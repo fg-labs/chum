@@ -13,9 +13,7 @@ Evaluate the effectiveness of baits in a hybrid selection panel.
 Install with mamba, conda, or run directly with pixi:
 
 ```bash
-pixi exec \
-    -c conda-forge -c bioconda \
-    chum --help
+pixi exec -c conda-forge -c bioconda chum --help
 ```
 
 ## Introduction
