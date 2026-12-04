@@ -1,17 +1,14 @@
-//! Interactive RNAfold subprocess wrapper.
+//! Oligo secondary structure: the [`Folder`] trait and its default `RNAfold` implementation.
 //!
-//! Spawns a single `RNAfold --noPS --temp=<T>` process and keeps it alive across
-//! all bait sequences to amortize process startup cost. Each bait sequence is
-//! sent to stdin; two lines are read back: the dot-bracket structure and the MFE
-//! annotation line `" (-12.34)"`.
-//!
-//! # Parameter file
-//!
-//! By default [`RnaFoldProcess::spawn`] passes the vendored `dna_mathews2004.par`
-//! parameter file via `--paramFile`, which configures RNAfold for DNA thermodynamics.
+//! [`RnaFold`] spawns a single `RNAfold --noPS --temp=<T>` process and keeps it
+//! alive across all bait sequences to amortize process startup cost. Each bait
+//! sequence is sent to stdin; two lines are read back: the dot-bracket structure
+//! and the MFE annotation line `" (-12.34)"`. The vendored ViennaRNA parameter
+//! files are selected with [`ParFile`]; the default configures DNA thermodynamics.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 
 use crate::error::{Error, Result, ResultExt};
 use tempfile::NamedTempFile;
@@ -97,6 +94,74 @@ impl std::fmt::Display for ParFile {
                 .map(|v| v.get_name().to_string())
                 .unwrap_or_else(|| format!("{:?}", self))
         )
+    }
+}
+
+/// A secondary structure predictor for single-stranded oligos.
+///
+/// The evaluator may fold sequences from several threads at once, so
+/// implementations must be thread-safe.
+pub trait Folder: Send + Sync {
+    /// Fold one nucleotide sequence.
+    fn fold(&self, sequence: &str) -> Result<FoldResult>;
+
+    /// Folding temperature in °C, reported in `oligo_fold_temperature`.
+    fn temperature(&self) -> f64;
+
+    /// Name of the energy parameter set, reported in `oligo_fold_param_file`.
+    fn parameter_name(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// The default [`Folder`]: a long-lived `RNAfold` subprocess shared behind a lock.
+pub struct RnaFold {
+    process: Mutex<RnaFoldProcess>,
+    par: ParFile,
+}
+
+impl RnaFold {
+    /// Spawn `RNAfold` at `temperature` °C with the bundled parameter file `par`.
+    ///
+    /// Fails when `RNAfold` is not on `$PATH` or cannot be started.
+    pub fn spawn(temperature: f64, par: ParFile) -> Result<Self> {
+        if !crate::on_path("RNAfold") {
+            return Err(Error::ToolNotFound("RNAfold".to_string()));
+        }
+        let process = RnaFoldProcess::spawn(temperature, par.bytes())?;
+        Ok(RnaFold {
+            process: Mutex::new(process),
+            par,
+        })
+    }
+}
+
+impl std::fmt::Debug for RnaFold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RnaFold")
+            .field("temperature", &self.temperature())
+            .field("par", &self.par)
+            .finish()
+    }
+}
+
+impl Folder for RnaFold {
+    fn fold(&self, sequence: &str) -> Result<FoldResult> {
+        self.process
+            .lock()
+            .map_err(|_| Error::Subprocess("RNAfold process lock is poisoned".to_string()))?
+            .fold(sequence)
+    }
+
+    fn temperature(&self) -> f64 {
+        self.process
+            .lock()
+            .map(|p| p.temp())
+            .unwrap_or_else(|e| e.into_inner().temp())
+    }
+
+    fn parameter_name(&self) -> Option<&str> {
+        self.par.file_name()
     }
 }
 

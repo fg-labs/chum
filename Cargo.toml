@@ -39,13 +39,13 @@ serde_with = "3"
 statrs = "0"
 thiserror = "2"
 tempfile = "3"
-which = "6"
 
 [dev-dependencies]
 assert_cmd = "2"
 pretty_assertions = "1"
 rstest = "0.26"
 tempfile = "3"
+which = "6"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }

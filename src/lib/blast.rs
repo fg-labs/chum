@@ -1,13 +1,12 @@
-//! BLASTn subprocess wrapper, format-6 parsing, and hit summarization.
+//! Sequence alignment: the [`Aligner`] trait and its default `blastn` implementation.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use crate::error::{Error, Result, ResultExt};
 use serde::Deserialize;
 
-use crate::intervals::Bait;
+use crate::error::{Error, Result, ResultExt};
 
 /// BLASTn format-6 output record (12 standard columns).
 #[derive(Debug, Clone, Deserialize)]
@@ -38,61 +37,80 @@ pub struct BlastHitFormat6 {
     pub bitscore: f64,
 }
 
-/// Configuration for a BLASTn run.
-#[derive(Debug, Clone)]
-pub struct BlastRunner {
-    /// BLAST database name.
-    pub db: String,
-    /// Directory containing the database files.
-    pub db_path: Option<PathBuf>,
-    /// Whether to enable DUST low-complexity masking.
-    pub dust: bool,
-    /// Number of CPU threads passed to blastn via `-num_threads`.
-    pub num_threads: usize,
+/// An aligner that reports hits for a batch of query sequences.
+///
+/// The evaluator calls [`Aligner::align_batch`] once per batch of baits and may
+/// align several batches at once from different threads. Hits need not be
+/// sorted; the evaluator orders them best first by e-value, then identity,
+/// then subject name and position. Subject coordinates are 1-based, and
+/// `sstart > send` denotes a minus-strand alignment, as in BLAST.
+pub trait Aligner: Send + Sync {
+    /// Align `sequences` and return one list of hits per sequence, in input order.
+    fn align_batch(&self, sequences: &[&str]) -> Result<Vec<Vec<BlastHitFormat6>>>;
 }
 
-impl BlastRunner {
-    /// Create a new [`BlastRunner`].
-    pub fn new(
-        db: impl Into<String>,
-        db_path: Option<PathBuf>,
-        dust: bool,
-        num_threads: usize,
-    ) -> Self {
-        BlastRunner {
+/// The default [`Aligner`]: runs a `blastn` subprocess per batch.
+#[derive(Debug, Clone)]
+pub struct BlastnAligner {
+    db: String,
+    db_path: Option<PathBuf>,
+    dust: bool,
+    threads: usize,
+}
+
+impl BlastnAligner {
+    /// Align against the BLAST database `db`, looked up in `db_path` or `$BLASTDB`.
+    ///
+    /// DUST masking is off and `blastn` uses one thread unless changed with
+    /// [`with_dust`](Self::with_dust) and [`with_threads`](Self::with_threads).
+    /// Fails when `blastn` is not on `$PATH` or the database does not exist.
+    pub fn new(db: impl Into<String>, db_path: Option<PathBuf>) -> Result<Self> {
+        let db = db.into();
+        if !crate::on_path("blastn") {
+            return Err(Error::ToolNotFound("blastn".to_string()));
+        }
+        if !database_exists(&db, db_path.as_deref()) {
+            return Err(Error::BlastDatabaseNotFound { db, path: db_path });
+        }
+        Ok(Self::unchecked(db, db_path))
+    }
+
+    pub(crate) fn unchecked(db: impl Into<String>, db_path: Option<PathBuf>) -> Self {
+        BlastnAligner {
             db: db.into(),
             db_path,
-            dust,
-            num_threads,
+            dust: false,
+            threads: 1,
         }
     }
 
-    /// Align a batch of bait sequences against the database.
-    ///
+    /// Enable or disable DUST low-complexity masking of query sequences.
+    pub fn with_dust(mut self, dust: bool) -> Self {
+        self.dust = dust;
+        self
+    }
+
+    /// Set the number of threads each `blastn` subprocess uses (`-num_threads`).
+    pub fn with_threads(mut self, threads: usize) -> Self {
+        self.threads = threads;
+        self
+    }
+}
+
+impl Aligner for BlastnAligner {
     /// Each sequence is written to the query FASTA under its zero-based batch index
-    /// (`>{i}`) rather than its bait name. Using the index as the identifier avoids
-    /// collisions between baits that share a name (or have no name at all) and keeps
-    /// every query uniquely addressable regardless of name or sequence content; hits are
-    /// routed back to the originating bait by parsing `qseqid` as that index. The query
-    /// FASTA is streamed to `blastn` via stdin and hits are read from stdout, avoiding
-    /// temporary files entirely.
-    ///
-    /// Returns one `Vec<BlastHitFormat6>` per input bait, in the same order.
-    pub fn align_batch(&self, baits: &[Bait]) -> Result<Vec<Vec<BlastHitFormat6>>> {
-        if baits.is_empty() {
+    /// (`>{i}`), so hits route back to their query whatever the bait names are. The
+    /// query is streamed to `blastn` via stdin and hits are read from stdout.
+    fn align_batch(&self, sequences: &[&str]) -> Result<Vec<Vec<BlastHitFormat6>>> {
+        if sequences.is_empty() {
             return Ok(vec![]);
         }
 
         let mut query = Vec::new();
-        for (i, bait) in baits.iter().enumerate() {
-            if let Some(seq) = &bait.sequence {
-                writeln!(query, ">{i}\n{seq}")?;
-            } else {
-                return Err(Error::MissingSequence(bait.name.clone()));
-            }
+        for (i, seq) in sequences.iter().enumerate() {
+            writeln!(query, ">{i}\n{seq}")?;
         }
 
-        // Spawn blastn: read query from stdin, write hits to stdout.
         let mut cmd = Command::new("blastn");
         cmd.arg("-query")
             .arg("-")
@@ -105,7 +123,7 @@ impl BlastRunner {
             .arg("-dust")
             .arg(if self.dust { "yes" } else { "no" })
             .arg("-num_threads")
-            .arg(self.num_threads.to_string())
+            .arg(self.threads.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -118,18 +136,14 @@ impl BlastRunner {
             .spawn()
             .context_with(|| "Failed to execute `blastn`; ensure it is on $PATH")?;
 
-        // Write FASTA to stdin in a background thread to avoid deadlock when
-        // blastn's stdout pipe buffer fills before we finish writing the query.
+        // Write from a thread so a full stdout pipe cannot deadlock the query write.
         let mut stdin = child.stdin.take().unwrap();
         let writer = thread::spawn(move || stdin.write_all(&query));
 
         let output = child
             .wait_with_output()
             .context_with(|| "Failed to wait for `blastn`")?;
-        // Capture the writer result but do not propagate it yet: if blastn exited early
-        // (e.g. the database was not found) it closes stdin, so the writer sees a benign
-        // BrokenPipe. The real cause is the non-zero exit status, so report that first
-        // and surface blastn's own stderr message.
+        // A failed blastn closes stdin early, so report its exit status before any BrokenPipe.
         let write_result = writer.join().unwrap();
 
         if !output.status.success() {
@@ -147,7 +161,6 @@ impl BlastRunner {
 
         write_result.context_with(|| "Failed to write query to blastn stdin")?;
 
-        // Parse format-6 output from stdout bytes.
         let mut hits_by_index: std::collections::HashMap<usize, Vec<BlastHitFormat6>> =
             std::collections::HashMap::new();
         let mut rdr = csv::ReaderBuilder::new()
@@ -163,26 +176,26 @@ impl BlastRunner {
             hits_by_index.entry(idx).or_default().push(hit);
         }
 
-        let mut results = Vec::with_capacity(baits.len());
-        for i in 0..baits.len() {
-            let mut hits = hits_by_index.remove(&i).unwrap_or_default();
-            // Sort by e-value ascending, then identity descending, then by subject coordinate.
-            hits.sort_by(|a, b| {
-                a.evalue
-                    .partial_cmp(&b.evalue)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| {
-                        b.pident
-                            .partial_cmp(&a.pident)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .then_with(|| a.sseqid.cmp(&b.sseqid))
-                    .then_with(|| a.sstart.cmp(&b.sstart))
-            });
-            results.push(hits);
-        }
-        Ok(results)
+        Ok((0..sequences.len())
+            .map(|i| hits_by_index.remove(&i).unwrap_or_default())
+            .collect())
     }
+}
+
+/// Sort hits best first: by e-value ascending, identity descending, then subject name and start.
+pub(crate) fn sort_hits(hits: &mut [BlastHitFormat6]) {
+    hits.sort_by(|a, b| {
+        a.evalue
+            .partial_cmp(&b.evalue)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.pident
+                    .partial_cmp(&a.pident)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.sseqid.cmp(&b.sseqid))
+            .then_with(|| a.sstart.cmp(&b.sstart))
+    });
 }
 
 /// Check that the BLAST database exists by looking for index files.
@@ -269,13 +282,26 @@ mod tests {
         ];
         // already sorted; swap and re-sort
         hits.swap(0, 1);
-        hits.sort_by(|a, b| {
-            a.evalue
-                .partial_cmp(&b.evalue)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        sort_hits(&mut hits);
         assert_eq!(hits[0].evalue, 1e-5);
         assert_eq!(hits[1].evalue, 1e-2);
+    }
+
+    #[test]
+    fn test_blastn_aligner_new_errors_for_missing_database() {
+        skip_if_missing!("blastn");
+        let err = BlastnAligner::new("definitely_nonexistent_blast_db_xyz123", None).unwrap_err();
+        assert!(matches!(err, Error::BlastDatabaseNotFound { .. }));
+        assert!(err.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn test_blastn_aligner_new_errors_when_blastn_not_on_path() {
+        if crate::on_path("blastn") {
+            return;
+        }
+        let err = BlastnAligner::new("some_db", None).unwrap_err();
+        assert!(matches!(err, Error::ToolNotFound(ref t) if t == "blastn"));
     }
 
     #[test]
@@ -290,18 +316,9 @@ mod tests {
 
     #[test]
     fn test_align_batch_empty_returns_empty_without_blastn() {
-        let runner = BlastRunner::new("dummy_db", None, false, 1);
+        let runner = BlastnAligner::unchecked("dummy_db", None);
         let results = runner.align_batch(&[]).unwrap();
         assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_align_batch_bait_without_sequence_returns_error() {
-        let runner = BlastRunner::new("dummy_db", None, false, 1);
-        let bait = Bait::new("chr1", 0, 100, "b");
-        let result = runner.align_batch(&[bait]);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("no sequence"));
     }
 
     #[test]
@@ -384,18 +401,7 @@ mod tests {
                 bitscore: 200.0,
             },
         ];
-        hits.sort_by(|a, b| {
-            a.evalue
-                .partial_cmp(&b.evalue)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    b.pident
-                        .partial_cmp(&a.pident)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| a.sseqid.cmp(&b.sseqid))
-                .then_with(|| a.sstart.cmp(&b.sstart))
-        });
+        sort_hits(&mut hits);
         assert!(
             (hits[0].pident - 100.0).abs() < 1e-9,
             "higher pident should sort first"
@@ -420,18 +426,7 @@ mod tests {
             bitscore: 200.0,
         };
         let mut hits = [make_hit("chr3"), make_hit("chr1"), make_hit("chr2")];
-        hits.sort_by(|a, b| {
-            a.evalue
-                .partial_cmp(&b.evalue)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| {
-                    b.pident
-                        .partial_cmp(&a.pident)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| a.sseqid.cmp(&b.sseqid))
-                .then_with(|| a.sstart.cmp(&b.sstart))
-        });
+        sort_hits(&mut hits);
         assert_eq!(hits[0].sseqid, "chr1");
         assert_eq!(hits[1].sseqid, "chr2");
         assert_eq!(hits[2].sseqid, "chr3");
@@ -473,17 +468,19 @@ mod tests {
     }
 
     #[test]
-    fn test_blast_runner_new_stores_fields() {
-        let runner = BlastRunner::new("mydb", Some(std::path::PathBuf::from("/tmp")), true, 4);
+    fn test_blastn_aligner_builder_stores_fields() {
+        let runner = BlastnAligner::unchecked("mydb", Some(std::path::PathBuf::from("/tmp")))
+            .with_dust(true)
+            .with_threads(4);
         assert_eq!(runner.db, "mydb");
         assert_eq!(runner.db_path, Some(std::path::PathBuf::from("/tmp")));
         assert!(runner.dust);
-        assert_eq!(runner.num_threads, 4);
+        assert_eq!(runner.threads, 4);
     }
 
     /// Run only when `blastn` and `makeblastdb` are both on $PATH.
     #[test]
-    fn test_blast_runner_align_batch_if_available() {
+    fn test_blastn_aligner_align_batch_if_available() {
         skip_if_missing!("blastn", "makeblastdb");
         use std::process::Command as StdCommand;
         use tempfile::TempDir;
@@ -514,10 +511,9 @@ mod tests {
         assert!(mdb.status.success(), "makeblastdb exited with failure");
 
         // Query with the exact same sequence — expect a perfect hit.
-        let bait = Bait::with_sequence("chr1", 0, seq_len, "bait0", seq.clone());
-        let runner = BlastRunner::new("testdb", Some(dir.path().to_path_buf()), false, 1);
+        let runner = BlastnAligner::new("testdb", Some(dir.path().to_path_buf())).unwrap();
 
-        let results = runner.align_batch(&[bait]).expect("align_batch failed");
+        let results = runner.align_batch(&[&seq]).expect("align_batch failed");
         assert_eq!(results.len(), 1);
 
         let hits = &results[0];

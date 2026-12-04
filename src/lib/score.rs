@@ -1,6 +1,8 @@
 //! Composite bait quality scoring.
 //!
-//! The `bait_score` function is a three-stage product:
+//! The evaluator scores each [`BaitMetric`] with a [`Scorer`], [`DefaultScorer`]
+//! unless another is configured. Any `Fn(&BaitMetric) -> Option<f64>` closure is
+//! also a [`Scorer`]. The default formula, [`bait_score`], is a three-stage product:
 //!
 //! ```text
 //! bait_score = quality_score × blast_multiplier × mito_multiplier
@@ -54,6 +56,31 @@
 
 use crate::metrics::BaitMetric;
 use crate::sequence::is_mito_chrom;
+
+/// Computes the composite `bait_score` of a fully evaluated [`BaitMetric`].
+pub trait Scorer: Send + Sync {
+    /// Score `metric`, or return `None` when there is too little data to score it.
+    fn score(&self, metric: &BaitMetric) -> Option<f64>;
+}
+
+/// The default [`Scorer`], which applies [`bait_score`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DefaultScorer;
+
+impl Scorer for DefaultScorer {
+    fn score(&self, metric: &BaitMetric) -> Option<f64> {
+        bait_score(metric)
+    }
+}
+
+impl<F> Scorer for F
+where
+    F: Fn(&BaitMetric) -> Option<f64> + Send + Sync,
+{
+    fn score(&self, metric: &BaitMetric) -> Option<f64> {
+        self(metric)
+    }
+}
 
 /// Compute a composite quality score for `metric` in the range [0, 1].
 ///
@@ -239,6 +266,22 @@ pub fn blast_specificity_score(hits: u32, second_hit_pct: Option<f64>) -> f64 {
 mod tests {
     use super::*;
     use crate::metrics::BaitMetric;
+
+    #[test]
+    fn test_default_scorer_matches_bait_score() {
+        let mut m = BaitMetric::from_position("b".to_string(), "chr1", 0, 100);
+        m.gc_content = Some(0.35);
+        m.longest_homopolymer_size = Some(4);
+        assert_eq!(DefaultScorer.score(&m), bait_score(&m));
+    }
+
+    #[test]
+    fn test_closure_is_a_scorer() {
+        let scorer = |m: &BaitMetric| m.gc_content;
+        let mut m = BaitMetric::from_position("b".to_string(), "chr1", 0, 100);
+        m.gc_content = Some(0.42);
+        assert_eq!(Scorer::score(&scorer, &m), Some(0.42));
+    }
 
     #[test]
     fn test_gc_score_optimal_range() {

@@ -17,6 +17,25 @@ pub use error::{Error, Result};
 pub use intervals::{Bait, Target};
 pub use metrics::{BaitGroupMetric, BaitMetric};
 
+/// Return `true` when an executable named `program` is on `$PATH`.
+pub(crate) fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(program)))
+    })
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.is_file() || path.with_extension("exe").is_file()
+}
+
 /// Skip the current test if any of the named tools are absent from `$PATH`.
 ///
 /// Accepts one or more tool names; skips if **any** are missing.
@@ -28,7 +47,7 @@ pub use metrics::{BaitGroupMetric, BaitMetric};
 #[cfg(test)]
 macro_rules! skip_if_missing {
     ($($tool:literal),+ $(,)?) => {
-        if $( ::which::which($tool).is_err() )||+ {
+        if $( !$crate::on_path($tool) )||+ {
             return;
         }
     };

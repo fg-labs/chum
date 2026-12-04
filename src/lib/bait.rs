@@ -3,15 +3,17 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use crate::error::{Error, Result, ResultExt};
 use log::*;
 use rust_lapper::{Interval, Lapper};
 
+use crate::blast::{self, Aligner, BlastnAligner};
 use crate::intervals::{Bait, Target};
 use crate::metrics::{BaitGroupMetric, BaitMetric};
-use crate::{blast, intervals, mappability, metrics, repbase, rnafold, score, sequence};
+use crate::rnafold::{Folder, ParFile, RnaFold};
+use crate::score::{DefaultScorer, Scorer};
+use crate::{intervals, mappability, metrics, repbase, sequence};
 
 /// Configuration for constructing a [`BaitEvaluator`].
 #[derive(Debug, Clone)]
@@ -36,12 +38,8 @@ pub struct EvaluatorConfig {
     pub oligo_fold: bool,
     /// Temperature in °C for RNAFold.
     pub oligo_fold_temp: f64,
-    /// ViennaRNA parameter file content; `None` = RNAfold built-in RNA defaults.
-    /// Defaults to the vendored `dna_mathews2004.par` bytes.
-    pub oligo_fold_param: Option<Vec<u8>>,
-    /// Display name of the parameter file written to the output TSV (e.g. `"dna_mathews2004.par"`).
-    /// `None` when RNAFold is disabled.
-    pub oligo_fold_param_name: Option<String>,
+    /// Bundled ViennaRNA parameter file for RNAFold.
+    pub oligo_fold_par: ParFile,
     /// Number of parallel worker threads.
     pub threads: usize,
     /// Number of baits per batch.
@@ -69,8 +67,7 @@ pub struct EvaluatorConfig {
 ///     rep_base: None,
 ///     oligo_fold: false,
 ///     oligo_fold_temp: 65.0,
-///     oligo_fold_param: None,
-///     oligo_fold_param_name: None,
+///     oligo_fold_par: chumlib::rnafold::ParFile::DnaMathews2004,
 ///     threads: 1,
 ///     batch_size: 50,
 /// };
@@ -80,18 +77,19 @@ pub struct EvaluatorConfig {
 /// ```
 pub struct BaitEvaluator {
     pub(crate) config: EvaluatorConfig,
-    /// BLAST runner, present when a BLAST database is configured.
-    pub blast: Option<blast::BlastRunner>,
+    /// Aligner, present when a BLAST database is configured.
+    pub aligner: Option<Box<dyn Aligner>>,
     pub(crate) mappability: Option<mappability::MappabilityReader>,
     pub(crate) repbase: Option<repbase::RepBaseReader>,
-    pub(crate) rnafold: Option<Mutex<rnafold::RnaFoldProcess>>,
+    pub(crate) folder: Option<Box<dyn Folder>>,
+    pub(crate) scorer: Box<dyn Scorer>,
 }
 
 impl std::fmt::Debug for BaitEvaluator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BaitEvaluator")
             .field("config", &self.config)
-            .field("blast", &self.blast)
+            .field("aligner", &self.aligner.as_ref().map(|_| "<Aligner>"))
             .field(
                 "mappability_path",
                 &self.mappability.as_ref().map(|_| "<MappabilityReader>"),
@@ -100,10 +98,7 @@ impl std::fmt::Debug for BaitEvaluator {
                 "repbase_path",
                 &self.repbase.as_ref().map(|_| "<RepBaseReader>"),
             )
-            .field(
-                "rnafold",
-                &self.rnafold.as_ref().map(|_| "<RnaFoldProcess>"),
-            )
+            .field("folder", &self.folder.as_ref().map(|_| "<Folder>"))
             .finish()
     }
 }
@@ -111,32 +106,14 @@ impl std::fmt::Debug for BaitEvaluator {
 impl BaitEvaluator {
     /// Construct and pre-load all resources from `config`.
     pub fn new(config: EvaluatorConfig) -> Result<Self> {
-        // Validate that blastn is available when a database is requested.
-        if let Some(ref db) = config.blast_db {
-            if which::which("blastn").is_err() {
-                return Err(Error::ToolNotFound("blastn".to_string()));
-            }
-            if !blast::database_exists(db, config.blast_db_path.as_deref()) {
-                return Err(Error::BlastDatabaseNotFound {
-                    db: db.clone(),
-                    path: config.blast_db_path.clone(),
-                });
-            }
-        }
-
-        // Validate that RNAfold is available when requested.
-        if config.oligo_fold && which::which("RNAfold").is_err() {
-            return Err(Error::ToolNotFound("RNAfold".to_string()));
-        }
-
-        let blast = config.blast_db.as_ref().map(|db| {
-            blast::BlastRunner::new(
-                db,
-                config.blast_db_path.clone(),
-                config.blast_dust,
-                config.blast_threads,
-            )
-        });
+        let aligner: Option<Box<dyn Aligner>> = match &config.blast_db {
+            Some(db) => Some(Box::new(
+                BlastnAligner::new(db, config.blast_db_path.clone())?
+                    .with_dust(config.blast_dust)
+                    .with_threads(config.blast_threads),
+            )),
+            None => None,
+        };
 
         let mappability = match &config.mappability {
             Some(path) => Some(
@@ -154,11 +131,10 @@ impl BaitEvaluator {
             None => None,
         };
 
-        let rnafold = if config.oligo_fold {
-            let param = config.oligo_fold_param.as_deref();
-            Some(Mutex::new(rnafold::RnaFoldProcess::spawn(
+        let folder: Option<Box<dyn Folder>> = if config.oligo_fold {
+            Some(Box::new(RnaFold::spawn(
                 config.oligo_fold_temp,
-                param,
+                config.oligo_fold_par,
             )?))
         } else {
             None
@@ -166,10 +142,11 @@ impl BaitEvaluator {
 
         Ok(BaitEvaluator {
             config,
-            blast,
+            aligner,
             mappability,
             repbase,
-            rnafold,
+            folder,
+            scorer: Box::new(DefaultScorer),
         })
     }
 
@@ -214,18 +191,18 @@ impl BaitEvaluator {
         }
 
         // Setup RNAFold.
-        if let Some(folder) = &self.rnafold
+        if let Some(folder) = &self.folder
             && let Some(seq) = &bait.sequence
         {
-            let result = folder.lock().unwrap().fold(seq)?;
+            let result = folder.fold(seq)?;
             metric.min_free_energy = Some(result.min_free_energy);
             metric.folding_structure = Some(result.structure);
-            metric.oligo_fold_temperature = Some(self.config.oligo_fold_temp);
-            metric.oligo_fold_param_file = self.config.oligo_fold_param_name.clone();
+            metric.oligo_fold_temperature = Some(folder.temperature());
+            metric.oligo_fold_param_file = folder.parameter_name().map(str::to_string);
         }
 
         // Preliminary composite score (without BLAST; recomputed after blast batch).
-        metric.bait_score = score::bait_score(&metric);
+        metric.bait_score = self.scorer.score(&metric);
 
         Ok(metric)
     }
@@ -294,11 +271,29 @@ impl BaitEvaluator {
 /// and RepBase — so those metrics still populate even when coordinates weren't in the header.
 pub fn apply_blast_to_batch(
     evaluator: &BaitEvaluator,
-    runner: &blast::BlastRunner,
+    aligner: &dyn Aligner,
     baits: &[Bait],
     metric_batch: &mut [BaitMetric],
 ) -> Result<()> {
-    let hit_batches = runner.align_batch(baits)?;
+    let sequences = baits
+        .iter()
+        .map(|b| {
+            b.sequence
+                .as_deref()
+                .ok_or_else(|| Error::MissingSequence(b.name.clone()))
+        })
+        .collect::<Result<Vec<&str>>>()?;
+    let mut hit_batches = aligner.align_batch(&sequences)?;
+    if hit_batches.len() != baits.len() {
+        return Err(Error::InvalidConfig(format!(
+            "aligner returned hits for {} sequences but {} were queried",
+            hit_batches.len(),
+            baits.len()
+        )));
+    }
+    hit_batches
+        .iter_mut()
+        .for_each(|hits| blast::sort_hits(hits));
     for (metric, (bait, hits)) in metric_batch
         .iter_mut()
         .zip(baits.iter().zip(hit_batches.iter()))
@@ -345,7 +340,7 @@ pub fn apply_blast_to_batch(
             metric.blast_proxy_bait = Some(proxy);
         }
 
-        metric.bait_score = score::bait_score(metric);
+        metric.bait_score = evaluator.scorer.score(metric);
     }
     Ok(())
 }
@@ -588,8 +583,7 @@ mod tests {
             rep_base: None,
             oligo_fold: false,
             oligo_fold_temp: 65.0,
-            oligo_fold_param: None,
-            oligo_fold_param_name: None,
+            oligo_fold_par: ParFile::DnaMathews2004,
             threads: 1,
             batch_size: 50,
         }
@@ -792,7 +786,7 @@ mod tests {
 
     #[test]
     fn test_bait_evaluator_new_errors_when_rnafold_not_on_path() {
-        if which::which("RNAfold").is_ok() {
+        if crate::on_path("RNAfold") {
             return; // skip when RNAfold is installed
         }
         let mut config = minimal_config();
@@ -807,7 +801,7 @@ mod tests {
 
     #[test]
     fn test_bait_evaluator_new_errors_when_blastn_not_on_path() {
-        if which::which("blastn").is_ok() {
+        if crate::on_path("blastn") {
             return; // skip when blastn is installed
         }
         let mut config = minimal_config();
@@ -1091,7 +1085,6 @@ mod tests {
         skip_if_missing!("RNAfold");
         let mut config = minimal_config();
         config.oligo_fold = true;
-        config.oligo_fold_param = Some(crate::rnafold::DNA_MATHEWS2004_PAR.to_vec());
         let result = BaitEvaluator::new(config);
         assert!(
             result.is_ok(),
@@ -1106,8 +1099,6 @@ mod tests {
         let mut config = minimal_config();
         config.oligo_fold = true;
         config.oligo_fold_temp = 65.0;
-        config.oligo_fold_param = Some(crate::rnafold::DNA_MATHEWS2004_PAR.to_vec());
-        config.oligo_fold_param_name = Some("dna_mathews2004.par".to_string());
         let evaluator = BaitEvaluator::new(config).unwrap();
         let bait = Bait::with_sequence("chr1", 0, 16, "b", "GCGCGCTTTTGCGCGC");
         let metric = evaluator.evaluate(&bait).unwrap();
@@ -1128,19 +1119,18 @@ mod tests {
         skip_if_missing!("RNAfold");
         let mut config = minimal_config();
         config.oligo_fold = true;
-        config.oligo_fold_param = Some(crate::rnafold::DNA_MATHEWS2004_PAR.to_vec());
         let evaluator = BaitEvaluator::new(config).unwrap();
         let debug_str = format!("{evaluator:?}");
         assert!(
-            debug_str.contains("RnaFoldProcess"),
-            "debug output should mention RnaFoldProcess"
+            debug_str.contains("Folder"),
+            "debug output should mention the folder"
         );
     }
 
     /// Build a [`BlastRunner`] pointing at the pre-built BLAST database bundled with test data.
-    fn blast_runner_fixture() -> blast::BlastRunner {
+    fn blast_runner_fixture() -> BlastnAligner {
         let db_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/blast");
-        blast::BlastRunner::new("hs38DH-chr3:129530791-129531030", Some(db_path), false, 1)
+        BlastnAligner::unchecked("hs38DH-chr3:129530791-129531030", Some(db_path))
     }
 
     /// First 60 bp of the `test-contig` sequence in the bundled BLAST test FASTA.
@@ -1150,7 +1140,7 @@ mod tests {
     fn test_apply_blast_to_batch_empty_batch_returns_ok() {
         // Empty slices must succeed without spawning blastn.
         let evaluator = BaitEvaluator::new(minimal_config()).unwrap();
-        let runner = blast::BlastRunner::new("dummy", None, false, 1);
+        let runner = BlastnAligner::unchecked("dummy", None);
         let result = apply_blast_to_batch(&evaluator, &runner, &[], &mut []);
         assert!(result.is_ok());
     }

@@ -97,17 +97,6 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         warn!("--ref not provided; sequence-dependent metrics will be skipped");
     }
 
-    // Resolve the RNAFold parameter file from the selected enum variant.
-    let (oligo_fold_param, oligo_fold_param_name): (Option<Vec<u8>>, Option<String>) =
-        if args.oligo_fold {
-            (
-                args.oligo_fold_par.bytes().map(|b| b.to_vec()),
-                args.oligo_fold_par.file_name().map(|s| s.to_string()),
-            )
-        } else {
-            (None, None)
-        };
-
     let config = EvaluatorConfig {
         reference: args.reference.clone(),
         target_padding: args.target_padding,
@@ -119,8 +108,7 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         rep_base: args.rep_base.clone(),
         oligo_fold: args.oligo_fold,
         oligo_fold_temp: args.oligo_fold_temp,
-        oligo_fold_param,
-        oligo_fold_param_name,
+        oligo_fold_par: args.oligo_fold_par,
         threads: args.threads,
         batch_size: args.batch_size,
     };
@@ -158,8 +146,8 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
                 .collect::<chumlib::Result<_>>()?;
 
             // BLAST is batched per-chunk for efficiency (one subprocess per chunk).
-            if let Some(ref runner) = evaluator.blast {
-                bait::apply_blast_to_batch(&evaluator, runner, chunk, &mut chunk_metrics)?;
+            if let Some(ref runner) = evaluator.aligner {
+                bait::apply_blast_to_batch(&evaluator, runner.as_ref(), chunk, &mut chunk_metrics)?;
             }
 
             for _ in chunk.iter() {
@@ -179,8 +167,8 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
                         .iter()
                         .map(|b| evaluator.evaluate(b))
                         .collect::<chumlib::Result<_>>()?;
-                    if let Some(ref runner) = evaluator.blast {
-                        bait::apply_blast_to_batch(&evaluator, runner, chunk, &mut ms)?;
+                    if let Some(ref runner) = evaluator.aligner {
+                        bait::apply_blast_to_batch(&evaluator, runner.as_ref(), chunk, &mut ms)?;
                     }
                     Ok(ms)
                 })
