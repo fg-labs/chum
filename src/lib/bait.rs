@@ -80,7 +80,8 @@ pub struct EvaluatorConfig {
 /// ```
 pub struct BaitEvaluator {
     pub(crate) config: EvaluatorConfig,
-    pub(crate) blast: Option<blast::BlastRunner>,
+    /// BLAST runner, present when a BLAST database is configured.
+    pub blast: Option<blast::BlastRunner>,
     pub(crate) mappability: Option<mappability::MappabilityReader>,
     pub(crate) repbase: Option<repbase::RepBaseReader>,
     pub(crate) rnafold: Option<Mutex<rnafold::RnaFoldProcess>>,
@@ -241,7 +242,7 @@ impl BaitEvaluator {
     /// before any baits are evaluated, instead of aborting mid-run on the first affected
     /// bait with a low-level tabix error. Unlocated (FASTA) baits are skipped here; their
     /// coordinates are resolved later from the BLAST top hit.
-    pub(crate) fn validate_bait_contigs(&self, baits: &[Bait]) -> Result<()> {
+    pub fn validate_bait_contigs(&self, baits: &[Bait]) -> Result<()> {
         if self.mappability.is_none() && self.repbase.is_none() {
             return Ok(());
         }
@@ -308,7 +309,7 @@ impl BaitEvaluator {
 /// For FASTA-input baits without embedded coordinates (`!bait.is_located()`), the BLAST
 /// top-hit interval is parsed back into a temporary [`Bait`] and used to query mappability
 /// and RepBase — so those metrics still populate even when coordinates weren't in the header.
-pub(crate) fn apply_blast_to_batch(
+pub fn apply_blast_to_batch(
     evaluator: &BaitEvaluator,
     runner: &blast::BlastRunner,
     baits: &[Bait],
@@ -370,7 +371,7 @@ pub(crate) fn apply_blast_to_batch(
 ///
 /// The interval is stored as `chrom:start-end` in 1-based closed (Picard) convention.
 /// Returns `None` if the field is absent or the string cannot be parsed.
-pub(crate) fn bait_from_top_hit(metric: &BaitMetric) -> Option<Bait> {
+pub fn bait_from_top_hit(metric: &BaitMetric) -> Option<Bait> {
     let interval = metric.blast_top_hit_interval.as_deref()?;
     let (chrom, range) = interval.split_once(':')?;
     let (start1, end1) = range.split_once('-')?;
@@ -385,10 +386,7 @@ pub(crate) fn bait_from_top_hit(metric: &BaitMetric) -> Option<Bait> {
 /// Load bait sequences from an indexed FASTA file using `bio::io::fasta::IndexedReader`.
 ///
 /// Coordinates are 0-based half-open (BED convention), matching what `bio` expects for `fetch`.
-pub(crate) fn load_sequences_from_fasta(
-    baits: &mut [Bait],
-    fasta_path: &std::path::Path,
-) -> Result<()> {
+pub fn load_sequences_from_fasta(baits: &mut [Bait], fasta_path: &std::path::Path) -> Result<()> {
     use bio::io::fasta::IndexedReader;
     use std::path::PathBuf;
 
@@ -442,11 +440,7 @@ pub(crate) fn load_sequences_from_fasta(
 }
 
 /// Populate target-centering fields on metrics using a lapper tree.
-pub(crate) fn apply_target_centering(
-    metrics: &mut [BaitMetric],
-    baits: &[Bait],
-    targets: &[Target],
-) {
+pub fn apply_target_centering(metrics: &mut [BaitMetric], baits: &[Bait], targets: &[Target]) {
     // Build per-chromosome lappers from targets.
     let mut by_chrom: HashMap<String, Vec<Interval<u64, usize>>> = HashMap::new();
     for (idx, target) in targets.iter().enumerate() {
@@ -496,7 +490,7 @@ pub(crate) fn apply_target_centering(
 }
 
 /// Build group metrics from bait metrics and target intervals.
-pub(crate) fn build_group_metrics(
+pub fn build_group_metrics(
     metrics: &[BaitMetric],
     targets: &[Target],
     padding: u32,

@@ -48,7 +48,7 @@ pub struct BaitMetric {
     /// Populated inside `apply_blast_to_batch`; used for target-centering in lieu of
     /// the original bait when no embedded coordinates were found in the FASTA header.
     #[serde(skip)]
-    pub(crate) blast_proxy_bait: Option<crate::intervals::Bait>,
+    pub blast_proxy_bait: Option<crate::intervals::Bait>,
 
     /// Strand of the bait (`+`, `-`, or `.`), when available from the input or BLAST top hit.
     #[serde(serialize_with = "serialize_option")]

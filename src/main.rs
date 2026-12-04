@@ -7,8 +7,10 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use env_logger::Env;
 use log::*;
 
-use chumlib::ScoreRunArgs;
 use chumlib::rnafold::ParFile;
+
+mod score;
+use score::ScoreRunArgs;
 
 use clap::builder::styling::{AnsiColor, Effects, Style, Styles};
 
@@ -248,7 +250,7 @@ fn main() -> Result<(), Error> {
                 batch_size: score.batch_size,
             };
 
-            match chumlib::run_score(args) {
+            match score::run_score(args) {
                 Ok(()) => process::exit(0),
                 Err(e) => {
                     error!("{e:#}");
