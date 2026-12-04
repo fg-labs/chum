@@ -318,17 +318,13 @@ impl Drop for RnaFoldProcess {
 
 /// Reject input that RNAfold would not read as exactly one sequence record.
 ///
-/// RNAfold skips blank lines, treats `>` lines as headers and stops at `@`, so
-/// such input would leave the reply unread or out of step with the next call.
+/// RNAfold skips blank, comment and constraint lines and treats other symbols as headers,
+/// strand breaks or end of input, so only IUPAC nucleotide codes keep replies in step.
 fn check_single_record(sequence: &str) -> Result<()> {
-    let invalid = sequence.is_empty()
-        || sequence.starts_with(['>', '@'])
-        || sequence
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control());
-    if invalid {
+    let is_nucleotide = |c: char| "ACGTURYSWKMBDHVN".contains(c.to_ascii_uppercase());
+    if sequence.is_empty() || !sequence.chars().all(is_nucleotide) {
         return Err(Error::InvalidInput(format!(
-            "Cannot fold {sequence:?}: RNAfold needs one non-empty line without whitespace"
+            "Cannot fold {sequence:?}: RNAfold needs one non-empty line of IUPAC nucleotide codes"
         )));
     }
     Ok(())
@@ -367,13 +363,29 @@ mod tests {
 
     #[test]
     fn test_check_single_record_rejects_unsafe_input() {
-        for bad in ["", "ACGT\nACGT", "ACGT\r", "AC GT", ">ACGT", "@ACGT", "\t"] {
+        let bad_inputs = [
+            "",
+            "ACGT\nACGT",
+            "ACGT\r",
+            "AC GT",
+            ">ACGT",
+            "@ACGT",
+            "\t",
+            "#ACGT",
+            "....",
+            "(((",
+            "AC&GT",
+            "ACG*",
+            "ACG-T",
+        ];
+        for bad in bad_inputs {
             assert!(
                 matches!(check_single_record(bad), Err(Error::InvalidInput(_))),
                 "{bad:?} should be rejected"
             );
         }
         assert!(check_single_record("ACGTacgtN").is_ok());
+        assert!(check_single_record("ACGURYSWKMBDHVNacguryswkmbdhvn").is_ok());
     }
 
     #[test]
@@ -382,6 +394,8 @@ mod tests {
         let folder = RnaFold::spawn(65.0, ParFile::DnaMathews2004).expect("spawn failed");
         assert!(folder.fold("").is_err());
         assert!(folder.fold("ACGT\nACGT").is_err());
+        assert!(folder.fold("#ACGT").is_err());
+        assert!(folder.fold("....").is_err());
         let result = folder.fold("GCGCGCTTTTGCGCGC").expect("fold failed");
         assert_eq!(result.structure.len(), 16);
     }
