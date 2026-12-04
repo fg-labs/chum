@@ -1,13 +1,16 @@
 //! Per-bait and per-target aggregated metric types.
+use std::io::Write;
+
 use serde::{Serialize, Serializer};
 use statrs::statistics::{Data, Max, Min, OrderStatistics};
 
 use crate::blast::BlastHitFormat6;
+use crate::error::Result;
 use crate::intervals::Bait;
 use crate::sequence::is_mito_chrom;
 
 /// Serialize an `Option<T>` as an empty string when `None`, or the value when `Some`.
-pub fn serialize_option<S, T>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
+pub(crate) fn serialize_option<S, T>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
     T: Serialize,
@@ -44,9 +47,7 @@ pub struct BaitMetric {
     #[serde(skip)]
     pub end: u64,
 
-    /// Proxy bait built from the BLAST top-hit coordinates for unlocated FASTA baits.
-    /// Populated inside `apply_blast_to_batch`; used for target-centering in lieu of
-    /// the original bait when no embedded coordinates were found in the FASTA header.
+    /// Location of the alignment top hit, set for unlocated baits that aligned.
     #[serde(skip)]
     pub(crate) blast_proxy_bait: Option<crate::intervals::Bait>,
 
@@ -205,7 +206,7 @@ pub struct BaitMetric {
 ///
 /// The bait's own interval is used to determine whether the top hit "matches"
 /// (exact same position) or "overlaps" (any overlap with bait).
-pub fn apply_blast_hits(metric: &mut BaitMetric, bait: &Bait, hits: &[BlastHitFormat6]) {
+pub(crate) fn apply_blast_hits(metric: &mut BaitMetric, bait: &Bait, hits: &[BlastHitFormat6]) {
     metric.blast_hits = Some(hits.len() as u32);
 
     if let Some(top) = hits.first() {
@@ -254,7 +255,7 @@ pub fn apply_blast_hits(metric: &mut BaitMetric, bait: &Bait, hits: &[BlastHitFo
 /// Compute mappability summary statistics and populate the relevant fields on `metric`.
 ///
 /// Does nothing when the scores vector is empty.
-pub fn apply_mappability(metric: &mut BaitMetric, scores: &[f64]) {
+pub(crate) fn apply_mappability(metric: &mut BaitMetric, scores: &[f64]) {
     if scores.is_empty() {
         return;
     }
@@ -278,13 +279,13 @@ pub fn apply_mappability(metric: &mut BaitMetric, scores: &[f64]) {
 }
 
 /// The separator used to join multiple RepBase feature names.
-pub const REPBASE_FEATURE_SEPARATOR: &str = ",";
+pub(crate) const REPBASE_FEATURE_SEPARATOR: &str = ",";
 
 /// Populate the `rep_base_features` field on `metric` from overlapping feature names.
 ///
 /// Sets the field to `None` when there are no overlapping features, or to a
 /// comma-joined sorted string otherwise.
-pub fn apply_repbase(metric: &mut BaitMetric, features: Vec<String>) {
+pub(crate) fn apply_repbase(metric: &mut BaitMetric, features: Vec<String>) {
     if features.is_empty() {
         metric.rep_base_features = None;
     } else {
@@ -293,6 +294,21 @@ pub fn apply_repbase(metric: &mut BaitMetric, features: Vec<String>) {
 }
 
 impl BaitMetric {
+    /// Parse the top-hit interval (1-based closed `chrom:start-end`) into a 0-based [`Bait`].
+    ///
+    /// The contig name may itself contain colons, as HLA contigs do.
+    pub(crate) fn top_hit_bait(&self) -> Option<Bait> {
+        let interval = self.blast_top_hit_interval.as_deref()?;
+        let (chrom, range) = interval.rsplit_once(':')?;
+        let (start1, end1) = range.split_once('-')?;
+        let start: u64 = start1.parse::<u64>().ok()?.checked_sub(1)?;
+        let end: u64 = end1.parse().ok()?;
+        if start >= end {
+            return None;
+        }
+        Some(Bait::new(chrom, start, end, &self.bait_name))
+    }
+
     /// Construct a metric from required positional fields; all optional fields default to `None`.
     pub fn from_position(bait_name: String, chrom: &str, start: u64, end: u64) -> Self {
         BaitMetric {
@@ -791,9 +807,108 @@ impl BaitGroupMetric {
     }
 }
 
+fn write_tsv<W: Write, T: Serialize>(writer: W, records: &[T]) -> Result<()> {
+    let mut wtr = csv::WriterBuilder::new()
+        .delimiter(b'\t')
+        .has_headers(true)
+        .from_writer(writer);
+    for r in records {
+        wtr.serialize(r)?;
+    }
+    wtr.flush()?;
+    Ok(())
+}
+
+/// Write [`BaitMetric`] records as a tab-separated table with a header row.
+///
+/// Unset fields are written as empty values. An empty slice writes nothing, not even the header.
+pub fn write_metrics_tsv<W: Write>(writer: W, metrics: &[BaitMetric]) -> Result<()> {
+    write_tsv(writer, metrics)
+}
+
+/// Write [`BaitGroupMetric`] records as a tab-separated table with a header row.
+///
+/// An empty slice writes nothing, not even the header.
+pub fn write_group_metrics_tsv<W: Write>(writer: W, metrics: &[BaitGroupMetric]) -> Result<()> {
+    write_tsv(writer, metrics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_top_hit_bait_valid_interval() {
+        let mut m = BaitMetric::from_position("b".to_string(), "chr2", 0, 100);
+        m.blast_top_hit_interval = Some("chr2:101-200".to_string());
+        let bait = m.top_hit_bait().unwrap();
+        assert_eq!(
+            (bait.chrom.as_str(), bait.start, bait.end),
+            ("chr2", 100, 200)
+        );
+    }
+
+    #[test]
+    fn test_top_hit_bait_keeps_colons_in_contig_name() {
+        let mut m = BaitMetric::from_position("b".to_string(), "unknown", 0, 100);
+        m.blast_top_hit_interval = Some("HLA-A*01:01:01:01:101-200".to_string());
+        let bait = m.top_hit_bait().unwrap();
+        assert_eq!(
+            (bait.chrom.as_str(), bait.start, bait.end),
+            ("HLA-A*01:01:01:01", 100, 200)
+        );
+    }
+
+    #[test]
+    fn test_top_hit_bait_single_base_interval() {
+        let mut m = BaitMetric::from_position("b".to_string(), "chr1", 0, 1);
+        m.blast_top_hit_interval = Some("chrX:50-50".to_string());
+        let bait = m.top_hit_bait().unwrap();
+        assert_eq!(
+            (bait.chrom.as_str(), bait.start, bait.end),
+            ("chrX", 49, 50)
+        );
+    }
+
+    #[test]
+    fn test_top_hit_bait_invalid_intervals_return_none() {
+        let mut m = BaitMetric::from_position("b".to_string(), "chr1", 0, 100);
+        assert!(m.top_hit_bait().is_none());
+        for bad in [
+            "not-a-valid-interval",
+            "chr1:200-100",
+            "chr1:51-50",
+            "chr1:0-100",
+        ] {
+            m.blast_top_hit_interval = Some(bad.to_string());
+            assert!(m.top_hit_bait().is_none(), "{bad} should not parse");
+        }
+    }
+
+    #[test]
+    fn test_write_metrics_tsv_produces_header_and_row() {
+        let metrics = vec![BaitMetric::from_position("b1".to_string(), "chr1", 0, 100)];
+        let mut output = Vec::new();
+        write_metrics_tsv(&mut output, &metrics).unwrap();
+        let s = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("bait_name\tinterval\t"));
+        assert!(lines[1].starts_with("b1\tchr1:1-100\t100\t"));
+    }
+
+    #[test]
+    fn test_write_group_metrics_tsv_produces_header_and_row() {
+        let m = BaitMetric::from_position("b1".to_string(), "chr1", 50, 150);
+        let g = BaitGroupMetric::build("t1".to_string(), "chr1:1-200".to_string(), 200, 0, &[&m]);
+        let mut output = Vec::new();
+        write_group_metrics_tsv(&mut output, &[g]).unwrap();
+        let s = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("target_name\t"));
+        assert!(lines[1].starts_with("t1\t"));
+    }
 
     #[test]
     fn test_bait_metric_from_position() {

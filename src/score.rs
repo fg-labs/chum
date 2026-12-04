@@ -1,0 +1,463 @@
+//! Orchestration for the `chum score` subcommand.
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, anyhow, bail};
+use log::*;
+use proglog::ProgLogBuilder;
+
+use chumlib::{
+    BaitEvaluator, BlastnAligner, Error, ParFile, Reference, RnaFold, Target, assign_targets,
+    group_by_target, intervals, write_group_metrics_tsv, write_metrics_tsv,
+};
+
+/// Log target of run messages, kept stable so `RUST_LOG` filters keep working.
+const LOG_TARGET: &str = "chumlib";
+
+/// Top-level run arguments, built from the CLI.
+#[derive(Debug)]
+pub struct ScoreRunArgs {
+    /// Input BED, Interval List, or FASTA of baits.
+    pub baits: PathBuf,
+    /// Output per-bait TSV path (stdout if `None` or `-`).
+    pub per_bait: Option<PathBuf>,
+    /// Indexed FASTA reference.
+    pub reference: Option<PathBuf>,
+    /// Target intervals for centering and group metrics.
+    pub targets: Option<PathBuf>,
+    /// Output per-target group metrics TSV.
+    pub per_target: Option<PathBuf>,
+    /// Bases to pad targets when matching baits.
+    pub target_padding: u32,
+    /// BLASTn database name.
+    pub blast_db: Option<String>,
+    /// Directory containing BLAST databases.
+    pub blast_db_path: Option<PathBuf>,
+    /// Enable DUST complexity masking.
+    pub blast_dust: bool,
+    /// Number of CPU threads passed to each `blastn` subprocess via `-num_threads`.
+    pub blast_threads: usize,
+    /// Mappability bedGraph.
+    pub mappability: Option<PathBuf>,
+    /// RepBase BED file.
+    pub rep_base: Option<PathBuf>,
+    /// Enable RNAFold.
+    pub oligo_fold: bool,
+    /// RNAFold temperature.
+    pub oligo_fold_temp: f64,
+    /// Bundled ViennaRNA parameter file to use for oligo folding.
+    pub oligo_fold_par: ParFile,
+    /// Parallel worker threads.
+    pub threads: usize,
+    /// Baits per batch.
+    pub batch_size: usize,
+}
+
+/// Run `chum` end-to-end given the provided [`ScoreRunArgs`].
+pub fn run_score(args: ScoreRunArgs) -> Result<()> {
+    if args.targets.is_some() != args.per_target.is_some() {
+        bail!("`--targets` and `--per-target` must both be provided or both omitted");
+    }
+
+    if args.batch_size == 0 {
+        bail!("`--batch-size` must be greater than 0");
+    }
+
+    let optional_files: &[(&str, Option<&PathBuf>)] = &[
+        ("--ref", args.reference.as_ref()),
+        ("--targets", args.targets.as_ref()),
+        ("--mappability", args.mappability.as_ref()),
+        ("--rep-base", args.rep_base.as_ref()),
+    ];
+    for (flag, path) in optional_files
+        .iter()
+        .filter_map(|(f, p)| p.map(|p| (*f, p)))
+    {
+        if !path.exists() {
+            bail!("{flag} file not found: {}", path.display());
+        }
+    }
+
+    if !args.baits.exists() {
+        bail!("Input file not found: {}", args.baits.display());
+    }
+
+    let mut baits = intervals::parse_intervals(&args.baits)
+        .with_context(|| format!("Failed to parse input: {}", args.baits.display()))?;
+
+    info!(
+        target: LOG_TARGET,
+        "Read {} bait intervals from {}",
+        baits.len(),
+        args.baits.display()
+    );
+
+    let reference = match &args.reference {
+        Some(path) => {
+            let reference = Reference::open(path)?;
+            reference.fill_sequences(&mut baits)?;
+            Some(reference)
+        }
+        None => {
+            if baits.iter().any(|b| b.sequence.is_none()) {
+                warn!(
+                    target: LOG_TARGET,
+                    "--ref not provided; sequence-dependent metrics will be skipped"
+                );
+            }
+            None
+        }
+    };
+
+    if args.threads > 1 && args.blast_threads > 1 && args.blast_db.is_some() {
+        warn!(
+            target: LOG_TARGET,
+            "BLAST concurrency: {} worker thread(s) × {} blastn thread(s) = up to {} total BLAST threads",
+            args.threads,
+            args.blast_threads,
+            args.threads.saturating_mul(args.blast_threads)
+        );
+    }
+
+    let evaluator = build_evaluator(&args, reference)?;
+
+    let progress = ProgLogBuilder::new()
+        .name("main")
+        .verb("Evaluated")
+        .noun("bait records")
+        .unit(100)
+        .build();
+
+    let mut metrics = evaluator.evaluate_all_with_progress(&baits, |n| {
+        for _ in 0..n {
+            progress.record();
+        }
+    })?;
+
+    let targets: Vec<Target> = match &args.targets {
+        Some(path) => intervals::parse_targets(path)
+            .with_context(|| format!("Failed to parse targets: {}", path.display()))?,
+        None => vec![],
+    };
+
+    if !targets.is_empty() {
+        assign_targets(&mut metrics, &targets);
+    }
+
+    let output_writer: Box<dyn std::io::Write> = match &args.per_bait {
+        Some(path) if path.to_str().unwrap_or("") != "-" => Box::new(std::fs::File::create(path)?),
+        _ => Box::new(std::io::stdout()),
+    };
+    write_metrics_tsv(output_writer, &metrics)?;
+
+    if let Some(gpath) = &args.per_target {
+        let group_metrics = group_by_target(&metrics, &targets, args.target_padding);
+        info!(
+            target: LOG_TARGET,
+            "Writing {} target group metrics to {}",
+            group_metrics.len(),
+            gpath.display()
+        );
+        let group_writer = std::fs::File::create(gpath)?;
+        write_group_metrics_tsv(group_writer, &group_metrics)?;
+    }
+
+    Ok(())
+}
+
+/// Build the evaluator from the CLI arguments, naming the flag behind a missing tool.
+fn build_evaluator(args: &ScoreRunArgs, reference: Option<Reference>) -> Result<BaitEvaluator> {
+    let missing_tool = |reason: &'static str| {
+        move |e: Error| match e {
+            Error::ToolNotFound(tool) => anyhow!("`{tool}` is not on $PATH but {reason}"),
+            e => e.into(),
+        }
+    };
+
+    let mut builder = BaitEvaluator::builder()
+        .threads(args.threads)
+        .batch_size(args.batch_size);
+    if let Some(reference) = reference {
+        builder = builder.reference(reference);
+    }
+    if let Some(db) = &args.blast_db {
+        let aligner = BlastnAligner::new(db, args.blast_db_path.clone())
+            .map_err(missing_tool("--blast-db was provided"))?
+            .with_dust(args.blast_dust)
+            .with_threads(args.blast_threads);
+        builder = builder.aligner(aligner);
+    }
+    if let Some(path) = &args.mappability {
+        builder = builder.mappability(path);
+    }
+    if let Some(path) = &args.rep_base {
+        builder = builder.repbase(path);
+    }
+    if args.oligo_fold {
+        let folder = RnaFold::spawn(args.oligo_fold_temp, args.oligo_fold_par)
+            .map_err(missing_tool("--oligo-fold was requested"))?;
+        builder = builder.folder(folder);
+    }
+    Ok(builder.build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::path::PathBuf;
+    use tempfile::NamedTempFile;
+
+    use super::*;
+
+    fn make_args(baits: PathBuf) -> ScoreRunArgs {
+        ScoreRunArgs {
+            baits,
+            per_bait: None,
+            reference: None,
+            targets: None,
+            per_target: None,
+            target_padding: 0,
+            blast_db: None,
+            blast_db_path: None,
+            blast_dust: false,
+            blast_threads: 1,
+            mappability: None,
+            rep_base: None,
+            oligo_fold: false,
+            oligo_fold_temp: 65.0,
+            oligo_fold_par: ParFile::DnaMathews2004,
+            threads: 1,
+            batch_size: 50,
+        }
+    }
+
+    #[test]
+    fn test_run_score_nonexistent_baits_errors() {
+        let args = make_args(PathBuf::from("/nonexistent/baits.bed"));
+        let result = run_score(args);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_run_score_batch_size_zero_errors() {
+        // `--batch-size 0` must be rejected cleanly, not panic in slice::chunks(0).
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.batch_size = 0;
+        let result = run_score(args);
+        assert!(result.is_err());
+        assert!(
+            result.unwrap_err().to_string().contains("batch-size"),
+            "error should mention --batch-size"
+        );
+    }
+
+    #[test]
+    fn test_run_score_targets_without_per_target_errors() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.targets = Some(f.path().to_path_buf());
+        args.per_target = None;
+        let result = run_score(args);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("--targets"),
+            "error should mention --targets, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_run_score_per_target_without_targets_errors() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let group_out = NamedTempFile::new().unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.targets = None;
+        args.per_target = Some(group_out.path().to_path_buf());
+        let result = run_score(args);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_run_score_nonexistent_reference_errors() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.reference = Some(PathBuf::from("/nonexistent/ref.fa"));
+        let result = run_score(args);
+        assert!(result.is_err());
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("--ref"),
+            "error should mention --ref, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_run_score_bed_input_succeeds() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let out = NamedTempFile::new().unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.per_bait = Some(out.path().to_path_buf());
+        let result = run_score(args);
+        assert!(
+            result.is_ok(),
+            "run_score failed: {:?}",
+            result.unwrap_err()
+        );
+        let content = std::fs::read_to_string(out.path()).unwrap();
+        assert!(
+            content.contains("bait_name"),
+            "output missing bait_name header"
+        );
+        assert!(content.contains("bait1"), "output missing bait name");
+    }
+
+    #[test]
+    fn test_run_score_outputs_to_stdout_when_no_output_path() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t50\tb1").unwrap();
+        let args = make_args(f.path().to_path_buf());
+        // output = None → writes to stdout; just verify no error
+        let result = run_score(args);
+        assert!(
+            result.is_ok(),
+            "run_score failed: {:?}",
+            result.unwrap_err()
+        );
+    }
+
+    #[test]
+    fn test_run_score_parallel_threads_succeeds() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        writeln!(f, "chr1\t200\t300\tbait2").unwrap();
+        let out = NamedTempFile::new().unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.threads = 2;
+        args.per_bait = Some(out.path().to_path_buf());
+        let result = run_score(args);
+        assert!(
+            result.is_ok(),
+            "parallel run_score failed: {:?}",
+            result.unwrap_err()
+        );
+        let content = std::fs::read_to_string(out.path()).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        // header + 2 data rows
+        assert_eq!(lines.len(), 3, "expected header + 2 rows");
+    }
+
+    #[test]
+    fn test_run_score_with_reference_fasta_populates_sequences() {
+        // The bundled test FASTA has contig "test-contig"; create matching BED input.
+        let fasta = std::path::PathBuf::from("tests/data/blast/hs38DH-chr3:129530791-129531030.fa");
+        if !fasta.exists() {
+            return;
+        }
+        let mut bed_f = NamedTempFile::new().unwrap();
+        writeln!(bed_f, "test-contig\t0\t30\tbait1").unwrap();
+        let out = NamedTempFile::new().unwrap();
+        let mut args = make_args(bed_f.path().to_path_buf());
+        args.reference = Some(fasta);
+        args.per_bait = Some(out.path().to_path_buf());
+        let result = run_score(args);
+        assert!(
+            result.is_ok(),
+            "run_score with reference FASTA failed: {:?}",
+            result.unwrap_err()
+        );
+        let content = std::fs::read_to_string(out.path()).unwrap();
+        // GC content column should be populated (not empty) since sequence was loaded.
+        let lines: Vec<&str> = content.lines().collect();
+        let headers: Vec<&str> = lines[0].split('\t').collect();
+        let gc_idx = headers.iter().position(|&h| h == "gc_content").unwrap();
+        let gc_val = lines[1].split('\t').nth(gc_idx).unwrap();
+        assert!(
+            !gc_val.is_empty(),
+            "gc_content should be non-empty when reference provided"
+        );
+    }
+
+    #[test]
+    fn test_run_score_fasta_without_coords_and_targets() {
+        // FASTA bait with no coordinate header → chrom="unknown".
+        // Combined with targets, this exercises placing an unlocated bait for targets.
+        let mut fasta_f = NamedTempFile::new().unwrap();
+        writeln!(fasta_f, ">bait_no_coords\nACGTACGTACGT").unwrap();
+        let mut targets_f = NamedTempFile::new().unwrap();
+        writeln!(targets_f, "chr1\t0\t200\ttarget1").unwrap();
+        let out = NamedTempFile::new().unwrap();
+        let group_out = NamedTempFile::new().unwrap();
+        let mut args = make_args(fasta_f.path().to_path_buf());
+        args.targets = Some(targets_f.path().to_path_buf());
+        args.per_target = Some(group_out.path().to_path_buf());
+        args.per_bait = Some(out.path().to_path_buf());
+        let result = run_score(args);
+        assert!(
+            result.is_ok(),
+            "run_score with unlocated FASTA bait failed: {:?}",
+            result.unwrap_err()
+        );
+    }
+
+    #[test]
+    fn test_run_score_parallel_blast_warning_executes() {
+        // The concurrency warning fires before the missing database fails the run.
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.threads = 2;
+        args.blast_threads = 2;
+        args.blast_db = Some("nonexistent_db_for_warning_test".to_string());
+        // Just verify the warn! path runs and we get some error (not a panic).
+        let _ = run_score(args); // error expected; we only care it doesn't panic
+    }
+
+    #[test]
+    fn test_run_score_oligo_fold_succeeds_or_names_flag() {
+        let mut f = NamedTempFile::new().unwrap();
+        writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let out = NamedTempFile::new().unwrap();
+        let mut args = make_args(f.path().to_path_buf());
+        args.oligo_fold = true;
+        args.per_bait = Some(out.path().to_path_buf());
+        match run_score(args) {
+            Ok(()) => assert!(which::which("RNAfold").is_ok()),
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("`RNAfold` is not on $PATH but --oligo-fold was requested"),
+                "unexpected error: {e}"
+            ),
+        }
+    }
+
+    #[test]
+    fn test_run_score_with_targets_and_per_target_succeeds() {
+        let mut baits_f = NamedTempFile::new().unwrap();
+        writeln!(baits_f, "chr1\t0\t100\tbait1").unwrap();
+        let mut targets_f = NamedTempFile::new().unwrap();
+        writeln!(targets_f, "chr1\t0\t200\ttarget1").unwrap();
+        let out = NamedTempFile::new().unwrap();
+        let group_out = NamedTempFile::new().unwrap();
+        let mut args = make_args(baits_f.path().to_path_buf());
+        args.targets = Some(targets_f.path().to_path_buf());
+        args.per_target = Some(group_out.path().to_path_buf());
+        args.per_bait = Some(out.path().to_path_buf());
+        let result = run_score(args);
+        assert!(
+            result.is_ok(),
+            "run_score failed: {:?}",
+            result.unwrap_err()
+        );
+        let group_content = std::fs::read_to_string(group_out.path()).unwrap();
+        assert!(
+            group_content.contains("target_name"),
+            "group output missing header"
+        );
+        assert!(group_content.contains("target1"));
+    }
+}

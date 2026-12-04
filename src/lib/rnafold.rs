@@ -1,19 +1,16 @@
-//! Interactive RNAfold subprocess wrapper.
+//! Oligo secondary structure: the [`Folder`] trait and its default `RNAfold` implementation.
 //!
-//! Spawns a single `RNAfold --noPS --temp=<T>` process and keeps it alive across
-//! all bait sequences to amortize process startup cost. Each bait sequence is
-//! sent to stdin; two lines are read back: the dot-bracket structure and the MFE
-//! annotation line `" (-12.34)"`.
-//!
-//! # Parameter file
-//!
-//! By default [`RnaFoldProcess::spawn`] passes the vendored `dna_mathews2004.par`
-//! parameter file via `--paramFile`, which configures RNAfold for DNA thermodynamics.
+//! [`RnaFold`] spawns a single `RNAfold --noPS --temp=<T>` process and keeps it
+//! alive across all bait sequences to amortize process startup cost. Each bait
+//! sequence is sent to stdin; two lines are read back: the dot-bracket structure
+//! and the MFE annotation line `" (-12.34)"`. The vendored ViennaRNA parameter
+//! files are selected with [`ParFile`]; the default configures DNA thermodynamics.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Error, Result, ResultExt};
 use tempfile::NamedTempFile;
 
 /// The vendored DNA Mathews 1999 parameter file, embedded at compile time.
@@ -36,11 +33,12 @@ pub const RNA_TURNER2004_PAR: &[u8] = include_bytes!("data/rna_turner2004.par");
 
 /// A bundled ViennaRNA thermodynamic parameter file.
 ///
-/// Each variant corresponds to a PAR file vendored into the binary. Use
-/// [`ParFile::bytes`] to obtain the raw bytes for passing to
-/// [`RnaFoldProcess::spawn`], or [`ParFile::file_name`] to get the canonical
-/// file name for display purposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+/// Each variant corresponds to a PAR file vendored into the binary and is
+/// passed to [`RnaFold::spawn`]. Use [`ParFile::bytes`] for the raw file, for
+/// example to configure an in-process folder, and [`ParFile::file_name`] for
+/// its canonical name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum ParFile {
     /// DNA Mathews 1999 parameters.
     DnaMathews1999,
@@ -60,6 +58,17 @@ pub enum ParFile {
 }
 
 impl ParFile {
+    /// Every variant, in declaration order.
+    pub const ALL: [ParFile; 7] = [
+        ParFile::DnaMathews1999,
+        ParFile::DnaMathews2004,
+        ParFile::RnaAndronescu2007,
+        ParFile::RnaLangdon2018,
+        ParFile::RnaTurner1999,
+        ParFile::RnaTurner2004,
+        ParFile::ViennaDefault,
+    ];
+
     /// Return the embedded bytes for this parameter file, or `None` for [`ParFile::ViennaDefault`].
     pub fn bytes(self) -> Option<&'static [u8]> {
         match self {
@@ -85,23 +94,109 @@ impl ParFile {
             ParFile::ViennaDefault => None,
         }
     }
+
+    /// Return the kebab-case name used on the command line, such as `dna-mathews2004`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ParFile::DnaMathews1999 => "dna-mathews1999",
+            ParFile::DnaMathews2004 => "dna-mathews2004",
+            ParFile::RnaAndronescu2007 => "rna-andronescu2007",
+            ParFile::RnaLangdon2018 => "rna-langdon2018",
+            ParFile::RnaTurner1999 => "rna-turner1999",
+            ParFile::RnaTurner2004 => "rna-turner2004",
+            ParFile::ViennaDefault => "vienna-default",
+        }
+    }
 }
 
 impl std::fmt::Display for ParFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Delegate to the clap-generated possible-value name for consistency.
-        write!(
-            f,
-            "{}",
-            <Self as clap::ValueEnum>::to_possible_value(self)
-                .map(|v| v.get_name().to_string())
-                .unwrap_or_else(|| format!("{:?}", self))
-        )
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for ParFile {
+    type Err = Error;
+
+    /// Parse a kebab-case name as returned by [`ParFile::name`].
+    fn from_str(s: &str) -> Result<Self> {
+        ParFile::ALL
+            .into_iter()
+            .find(|p| p.name() == s)
+            .ok_or_else(|| Error::InvalidConfig(format!("unknown ViennaRNA parameter file: {s}")))
+    }
+}
+
+/// A secondary structure predictor for single-stranded oligos.
+///
+/// The evaluator may fold sequences from several threads at once, so
+/// implementations must be thread-safe.
+pub trait Folder: Send + Sync {
+    /// Fold one nucleotide sequence.
+    fn fold(&self, sequence: &str) -> Result<FoldResult>;
+
+    /// Folding temperature in °C, reported in `oligo_fold_temperature`.
+    fn temperature(&self) -> f64;
+
+    /// Name of the energy parameter set, reported in `oligo_fold_param_file`.
+    fn parameter_name(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// The default [`Folder`]: a long-lived `RNAfold` subprocess shared behind a lock.
+pub struct RnaFold {
+    process: Mutex<RnaFoldProcess>,
+    par: ParFile,
+}
+
+impl RnaFold {
+    /// Spawn `RNAfold` at `temperature` °C with the bundled parameter file `par`.
+    ///
+    /// Fails when `RNAfold` is not on `$PATH` or cannot be started.
+    pub fn spawn(temperature: f64, par: ParFile) -> Result<Self> {
+        if !crate::on_path("RNAfold") {
+            return Err(Error::ToolNotFound("RNAfold".to_string()));
+        }
+        let process = RnaFoldProcess::spawn(temperature, par.bytes())?;
+        Ok(RnaFold {
+            process: Mutex::new(process),
+            par,
+        })
+    }
+}
+
+impl std::fmt::Debug for RnaFold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RnaFold")
+            .field("temperature", &self.temperature())
+            .field("par", &self.par)
+            .finish()
+    }
+}
+
+impl Folder for RnaFold {
+    fn fold(&self, sequence: &str) -> Result<FoldResult> {
+        self.process
+            .lock()
+            .map_err(|_| Error::Subprocess("RNAfold process lock is poisoned".to_string()))?
+            .fold(sequence)
+    }
+
+    fn temperature(&self) -> f64 {
+        self.process
+            .lock()
+            .map(|p| p.temp())
+            .unwrap_or_else(|e| e.into_inner().temp())
+    }
+
+    fn parameter_name(&self) -> Option<&str> {
+        self.par.file_name()
     }
 }
 
 /// An active RNAfold subprocess.
-pub struct RnaFoldProcess {
+pub(crate) struct RnaFoldProcess {
     child: Child,
     /// `Option` so `Drop` can take ownership to close stdin before killing the process.
     stdin: Option<ChildStdin>,
@@ -114,10 +209,10 @@ pub struct RnaFoldProcess {
 impl RnaFoldProcess {
     /// Spawn an `RNAfold` process at the given temperature (°C).
     ///
-    /// `param_content` — raw bytes of a ViennaRNA parameter file to pass via
+    /// The `param_content` argument holds the raw bytes of a ViennaRNA parameter file to pass via
     /// `--paramFile`. Use [`DNA_MATHEWS2004_PAR`] for DNA thermodynamics (the
     /// recommended default) or `None` to rely on RNAfold's built-in RNA defaults.
-    pub fn spawn(temp: f64, param_content: Option<&[u8]>) -> Result<Self> {
+    pub(crate) fn spawn(temp: f64, param_content: Option<&[u8]>) -> Result<Self> {
         let mut cmd = Command::new("RNAfold");
         cmd.arg("--noPS").arg(format!("--temp={}", temp));
 
@@ -127,9 +222,9 @@ impl RnaFoldProcess {
         let param_file: Option<NamedTempFile> = match param_content {
             Some(bytes) => {
                 let mut f = NamedTempFile::new()
-                    .with_context(|| "Cannot create temp file for RNAfold param")?;
+                    .context_with(|| "Cannot create temp file for RNAfold param")?;
                 f.write_all(bytes)
-                    .with_context(|| "Cannot write RNAfold param file")?;
+                    .context_with(|| "Cannot write RNAfold param file")?;
                 cmd.arg("--paramFile").arg(f.path());
                 Some(f)
             }
@@ -141,13 +236,16 @@ impl RnaFoldProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| "Failed to spawn `RNAfold`; ensure it is on $PATH")?;
+            .context_with(|| "Failed to spawn `RNAfold`; ensure it is on $PATH")?;
 
-        let stdin = child.stdin.take().context("Could not take RNAfold stdin")?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Subprocess("Could not take RNAfold stdin".to_string()))?;
         let stdout = child
             .stdout
             .take()
-            .context("Could not take RNAfold stdout")?;
+            .ok_or_else(|| Error::Subprocess("Could not take RNAfold stdout".to_string()))?;
 
         Ok(RnaFoldProcess {
             child,
@@ -164,29 +262,45 @@ impl RnaFoldProcess {
     /// Write `sequence\n` then read two lines:
     ///   1. The input sequence echoed back (or the header)
     ///   2. The structure + MFE: `"((...)). (-7.40)"`
-    pub fn fold(&mut self, sequence: &str) -> Result<FoldResult> {
+    pub(crate) fn fold(&mut self, sequence: &str) -> Result<FoldResult> {
+        check_single_record(sequence)?;
         let stdin = self
             .stdin
             .as_mut()
-            .context("RNAfold stdin is already closed")?;
-        writeln!(stdin, "{}", sequence)?;
-        stdin.flush()?;
+            .ok_or_else(|| Error::Subprocess("RNAfold stdin is already closed".to_string()))?;
+        writeln!(stdin, "{}", sequence)
+            .and_then(|_| stdin.flush())
+            .context_with(|| "Cannot write sequence to RNAfold stdin")?;
 
         let mut echo_line = String::new();
-        if self.stdout.read_line(&mut echo_line)? == 0 {
-            bail!("RNAfold exited unexpectedly before echoing the sequence");
+        if self
+            .stdout
+            .read_line(&mut echo_line)
+            .context_with(|| "Cannot read RNAfold output")?
+            == 0
+        {
+            return Err(Error::Subprocess(
+                "RNAfold exited unexpectedly before echoing the sequence".to_string(),
+            ));
         }
 
         let mut result_line = String::new();
-        if self.stdout.read_line(&mut result_line)? == 0 {
-            bail!("RNAfold exited unexpectedly before writing the structure");
+        if self
+            .stdout
+            .read_line(&mut result_line)
+            .context_with(|| "Cannot read RNAfold output")?
+            == 0
+        {
+            return Err(Error::Subprocess(
+                "RNAfold exited unexpectedly before writing the structure".to_string(),
+            ));
         }
 
         parse_rnafold_line(&result_line)
     }
 
     /// Return the temperature the process was started with.
-    pub fn temp(&self) -> f64 {
+    pub(crate) fn temp(&self) -> f64 {
         self.temp
     }
 }
@@ -202,6 +316,20 @@ impl Drop for RnaFoldProcess {
     }
 }
 
+/// Reject input that RNAfold would not read as exactly one sequence record.
+///
+/// RNAfold skips blank, comment and constraint lines and treats other symbols as headers,
+/// strand breaks or end of input, so only IUPAC nucleotide codes keep replies in step.
+fn check_single_record(sequence: &str) -> Result<()> {
+    let is_nucleotide = |c: char| "ACGTURYSWKMBDHVN".contains(c.to_ascii_uppercase());
+    if sequence.is_empty() || !sequence.chars().all(is_nucleotide) {
+        return Err(Error::InvalidInput(format!(
+            "Cannot fold {sequence:?}: RNAfold needs one non-empty line of IUPAC nucleotide codes"
+        )));
+    }
+    Ok(())
+}
+
 /// The result of folding a single nucleotide sequence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoldResult {
@@ -212,16 +340,16 @@ pub struct FoldResult {
 }
 
 /// Parse a single RNAfold output line `"structure (mfe)"` without spawning a process.
-pub fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
+pub(crate) fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
     let line = line.trim();
     let last_space = line
         .rfind(" (")
-        .with_context(|| format!("Unexpected RNAfold line: {:?}", line))?;
+        .ok_or_else(|| Error::parse(format!("Unexpected RNAfold line: {:?}", line)))?;
     let structure = line[..last_space].trim().to_string();
     let mfe_str = line[last_space + 2..].trim_end_matches(')').trim();
     let mfe: f64 = mfe_str
         .parse()
-        .with_context(|| format!("Cannot parse MFE from {:?}", line))?;
+        .map_err(|e| Error::parse_with(format!("Cannot parse MFE from {:?}", line), e))?;
     Ok(FoldResult {
         structure,
         min_free_energy: mfe,
@@ -232,6 +360,45 @@ pub fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
 mod tests {
     use super::*;
     use crate::skip_if_missing;
+
+    #[test]
+    fn test_check_single_record_rejects_unsafe_input() {
+        let bad_inputs = [
+            "",
+            "ACGT\nACGT",
+            "ACGT\r",
+            "AC GT",
+            ">ACGT",
+            "@ACGT",
+            "\t",
+            "#ACGT",
+            "....",
+            "(((",
+            "AC&GT",
+            "ACG*",
+            "ACG-T",
+        ];
+        for bad in bad_inputs {
+            assert!(
+                matches!(check_single_record(bad), Err(Error::InvalidInput(_))),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(check_single_record("ACGTacgtN").is_ok());
+        assert!(check_single_record("ACGURYSWKMBDHVNacguryswkmbdhvn").is_ok());
+    }
+
+    #[test]
+    fn test_rnafold_survives_rejected_input_if_available() {
+        skip_if_missing!("RNAfold");
+        let folder = RnaFold::spawn(65.0, ParFile::DnaMathews2004).expect("spawn failed");
+        assert!(folder.fold("").is_err());
+        assert!(folder.fold("ACGT\nACGT").is_err());
+        assert!(folder.fold("#ACGT").is_err());
+        assert!(folder.fold("....").is_err());
+        let result = folder.fold("GCGCGCTTTTGCGCGC").expect("fold failed");
+        assert_eq!(result.structure.len(), 16);
+    }
 
     #[test]
     fn test_parse_rnafold_line_unfolded() {
@@ -352,6 +519,24 @@ mod tests {
         assert_eq!(ParFile::DnaMathews1999.to_string(), "dna-mathews1999");
         assert_eq!(ParFile::DnaMathews2004.to_string(), "dna-mathews2004");
         assert_eq!(ParFile::ViennaDefault.to_string(), "vienna-default");
+    }
+
+    #[test]
+    fn test_par_file_from_str_round_trips() {
+        for par in ParFile::ALL {
+            assert_eq!(par.name().parse::<ParFile>().unwrap(), par);
+        }
+        assert!("not-a-par-file".parse::<ParFile>().is_err());
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_par_file_name_matches_clap_value() {
+        use clap::ValueEnum;
+        assert_eq!(ParFile::value_variants(), ParFile::ALL);
+        for par in ParFile::ALL {
+            assert_eq!(par.to_possible_value().unwrap().get_name(), par.name());
+        }
     }
 
     #[test]

@@ -7,8 +7,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Error, Result, ResultExt};
 
 use crate::intervals::Bait;
 use noodles::core::Region;
@@ -22,17 +23,21 @@ use noodles::tabix;
 ///
 /// [`overlapping_features`]: RepBaseReader::overlapping_features
 #[derive(Debug)]
-pub struct RepBaseReader {
+pub(crate) struct RepBaseReader {
     path: PathBuf,
+    names: OnceLock<HashSet<String>>,
 }
 
 impl RepBaseReader {
     /// Open a tabix-indexed bgzf-compressed BED file.
     ///
     /// Expects a `{path}.tbi` index file alongside the compressed file.
-    pub fn new(path: &Path) -> Result<Self> {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
         if !path.exists() {
-            bail!("RepBase file not found: {}", path.display());
+            return Err(Error::FileNotFound {
+                kind: "RepBase",
+                path: path.to_path_buf(),
+            });
         }
         // Build the sibling `.tbi` path from the raw OS bytes, not the lossy
         // `display()` string, so non-UTF-8 filenames resolve to the correct path.
@@ -42,15 +47,21 @@ impl RepBaseReader {
             PathBuf::from(p)
         };
         if !tbi.exists() {
-            bail!(
-                "Tabix index not found: {}; run `tabix -p bed {}` to create it",
-                tbi.display(),
-                path.display()
-            );
+            return Err(Error::IndexNotFound {
+                kind: "Tabix",
+                hint: format!("tabix -p bed {}", path.display()),
+                path: tbi,
+            });
         }
         Ok(RepBaseReader {
             path: path.to_path_buf(),
+            names: OnceLock::new(),
         })
+    }
+
+    /// The path of the indexed file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Return the set of reference (contig) names present in the tabix index.
@@ -58,39 +69,45 @@ impl RepBaseReader {
     /// Used to validate bait contigs up front so a missing contig or naming mismatch
     /// (e.g. `chr1` vs `1`) fails fast with a clear message, rather than erroring
     /// mid-run on the first affected bait.
-    pub fn reference_names(&self) -> Result<HashSet<String>> {
+    pub(crate) fn reference_names(&self) -> Result<&HashSet<String>> {
+        if let Some(names) = self.names.get() {
+            return Ok(names);
+        }
         let reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)
-            .with_context(|| format!("Cannot open tabix file: {}", self.path.display()))?;
-        let header = reader
-            .index()
-            .header()
-            .with_context(|| format!("Tabix index has no header: {}", self.path.display()))?;
-        Ok(header
+            .context_with(|| format!("Cannot open tabix file: {}", self.path.display()))?;
+        let header = reader.index().header().ok_or_else(|| {
+            Error::parse(format!(
+                "Tabix index has no header: {}",
+                self.path.display()
+            ))
+        })?;
+        let names = header
             .reference_sequence_names()
             .iter()
             .map(|name| name.to_string())
-            .collect())
+            .collect();
+        Ok(self.names.get_or_init(|| names))
     }
 
     /// Return a sorted list of feature names overlapping `bait`.
-    pub fn overlapping_features(&self, bait: &Bait) -> Result<Vec<String>> {
+    pub(crate) fn overlapping_features(&self, bait: &Bait) -> Result<Vec<String>> {
         let region_str = format!("{}:{}-{}", bait.chrom, bait.start + 1, bait.end);
         let region: Region = region_str
             .parse()
-            .with_context(|| format!("Invalid region string: {region_str}"))?;
+            .map_err(|e| Error::parse_with(format!("Invalid region string: {region_str}"), e))?;
 
         let mut reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)
-            .with_context(|| format!("Cannot open tabix file: {}", self.path.display()))?;
+            .context_with(|| format!("Cannot open tabix file: {}", self.path.display()))?;
 
         let query = reader
             .query(&region)
-            .with_context(|| format!("Tabix query failed for {region_str}"))?;
+            .context_with(|| format!("Tabix query failed for {region_str}"))?;
 
         let mut names = Vec::new();
         for result in query {
-            let record = result?;
+            let record = result.context_with(|| format!("Tabix read failed for {region_str}"))?;
             let line = record.as_ref();
             let fields: Vec<&str> = line.splitn(5, '\t').collect();
             if fields.len() < 4 {

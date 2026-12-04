@@ -1,6 +1,6 @@
 //! Sequence-based bait metrics computed directly from the nucleotide string.
 
-use anyhow::{Context, Result};
+use crate::error::{Error, Result};
 
 /// Return the reverse complement of a DNA sequence (case-preserving, IUPAC-aware).
 ///
@@ -22,9 +22,12 @@ use anyhow::{Context, Result};
 /// assert_eq!(reverse_complement("acgt").unwrap(), "acgt");
 /// ```
 pub fn reverse_complement(seq: &str) -> Result<String> {
-    String::from_utf8(bio::alphabets::dna::revcomp(seq.as_bytes())).with_context(
-        || "reverse complement produced non-UTF-8 output; the sequence contains non-ASCII bytes",
-    )
+    String::from_utf8(bio::alphabets::dna::revcomp(seq.as_bytes())).map_err(|e| {
+        Error::parse_with(
+            "reverse complement produced non-UTF-8 output; the sequence contains non-ASCII bytes",
+            e,
+        )
+    })
 }
 
 /// Compute GC content as a fraction.

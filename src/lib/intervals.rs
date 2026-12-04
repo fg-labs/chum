@@ -19,9 +19,12 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Error, Result, ResultExt};
 use bio::io::fasta;
 use noodles::sam;
+
+/// The chromosome name given to baits whose input carried no genomic coordinates.
+pub const UNLOCATED_CHROM: &str = "unknown";
 
 /// A genomic interval representing a single bait.
 #[derive(Debug, Clone, PartialEq)]
@@ -88,7 +91,7 @@ impl Bait {
     /// coordinates `unknown:0-<seq_len>` and cannot be used for tabix or
     /// target-centering queries.
     pub fn is_located(&self) -> bool {
-        self.chrom != "unknown"
+        self.chrom != UNLOCATED_CHROM
     }
 }
 
@@ -99,7 +102,7 @@ pub enum IntervalFormat {
     Bed,
     /// Picard/GATK Interval List format (SAM header + 1-based closed records).
     IntervalList,
-    /// FASTA format — coordinates extracted from `>name chrom:start-end` headers.
+    /// FASTA format, with coordinates extracted from `>name chrom:start-end` headers.
     Fasta,
 }
 
@@ -113,9 +116,9 @@ pub enum IntervalFormat {
 pub fn detect_format_reader<R: BufRead>(reader: &mut R) -> Result<IntervalFormat> {
     let buf = reader
         .fill_buf()
-        .with_context(|| "I/O error peeking interval source")?;
+        .context_with(|| "I/O error peeking interval source")?;
     if buf.is_empty() {
-        bail!("Interval source is empty");
+        return Err(Error::parse("Interval source is empty".to_string()));
     }
     Ok(match buf[0] {
         b'@' => IntervalFormat::IntervalList,
@@ -131,9 +134,9 @@ pub fn detect_format_reader<R: BufRead>(reader: &mut R) -> Result<IntervalFormat
 /// - otherwise → BED
 pub fn detect_format(path: &Path) -> Result<IntervalFormat> {
     let file =
-        File::open(path).with_context(|| format!("Cannot open baits file: {}", path.display()))?;
+        File::open(path).context_with(|| format!("Cannot open baits file: {}", path.display()))?;
     detect_format_reader(&mut BufReader::new(file))
-        .with_context(|| format!("in {}", path.display()))
+        .context_with(|| format!("in {}", path.display()))
 }
 
 /// Parse baits from a [`BufRead`] source, auto-detecting the format.
@@ -149,7 +152,7 @@ pub fn parse_intervals_reader<R: BufRead>(mut reader: R) -> Result<Vec<Bait>> {
 /// Parse baits from a BED, Interval List, or FASTA file, auto-detecting the format.
 pub fn parse_intervals(path: &Path) -> Result<Vec<Bait>> {
     let file =
-        File::open(path).with_context(|| format!("Cannot open baits file: {}", path.display()))?;
+        File::open(path).context_with(|| format!("Cannot open baits file: {}", path.display()))?;
     parse_intervals_reader(BufReader::new(file))
 }
 
@@ -160,7 +163,7 @@ pub fn parse_intervals(path: &Path) -> Result<Vec<Bait>> {
 /// If the name column is absent the interval coordinates are used as the name.
 pub fn parse_bed(path: &Path) -> Result<Vec<Bait>> {
     let file =
-        File::open(path).with_context(|| format!("Cannot open BED file: {}", path.display()))?;
+        File::open(path).context_with(|| format!("Cannot open BED file: {}", path.display()))?;
     parse_bed_reader(BufReader::new(file))
 }
 
@@ -168,7 +171,7 @@ pub fn parse_bed(path: &Path) -> Result<Vec<Bait>> {
 pub fn parse_bed_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
     let mut baits = Vec::new();
     for (lineno, line_result) in reader.lines().enumerate() {
-        let line = line_result.with_context(|| format!("I/O error on BED line {}", lineno + 1))?;
+        let line = line_result.context_with(|| format!("I/O error on BED line {}", lineno + 1))?;
         let line = line.trim();
         if line.is_empty()
             || line.starts_with('#')
@@ -179,21 +182,32 @@ pub fn parse_bed_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
         }
         let fields: Vec<&str> = line.splitn(7, '\t').collect();
         if fields.len() < 3 {
-            bail!(
+            return Err(Error::parse(format!(
                 "BED line {} has fewer than 3 fields: {:?}",
                 lineno + 1,
                 line
-            );
+            )));
         }
         let chrom = fields[0].to_string();
-        let start: u64 = fields[1]
-            .parse()
-            .with_context(|| format!("BED line {}: invalid start '{}'", lineno + 1, fields[1]))?;
-        let end: u64 = fields[2]
-            .parse()
-            .with_context(|| format!("BED line {}: invalid end '{}'", lineno + 1, fields[2]))?;
+        let start: u64 = fields[1].parse().map_err(|e| {
+            Error::parse_with(
+                format!("BED line {}: invalid start '{}'", lineno + 1, fields[1]),
+                e,
+            )
+        })?;
+        let end: u64 = fields[2].parse().map_err(|e| {
+            Error::parse_with(
+                format!("BED line {}: invalid end '{}'", lineno + 1, fields[2]),
+                e,
+            )
+        })?;
         if start > end {
-            bail!("BED line {}: start ({}) > end ({})", lineno + 1, start, end);
+            return Err(Error::parse(format!(
+                "BED line {}: start ({}) > end ({})",
+                lineno + 1,
+                start,
+                end
+            )));
         }
         let name = if fields.len() >= 4 && !fields[3].is_empty() {
             fields[3].to_string()
@@ -217,7 +231,7 @@ pub fn parse_bed_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
 /// the format `chrom\tstart\tend\tstrand\tname` and are converted to 0-based half-open.
 pub fn parse_interval_list(path: &Path) -> Result<Vec<Bait>> {
     let file = File::open(path)
-        .with_context(|| format!("Cannot open Interval List file: {}", path.display()))?;
+        .context_with(|| format!("Cannot open Interval List file: {}", path.display()))?;
     parse_interval_list_reader(BufReader::new(file))
 }
 
@@ -233,53 +247,59 @@ pub fn parse_interval_list_reader<R: BufRead>(mut reader: R) -> Result<Vec<Bait>
         let mut sam_reader = sam::io::Reader::new(&mut reader);
         sam_reader
             .read_header()
-            .with_context(|| "Error reading Interval List SAM header")?;
+            .context_with(|| "Error reading Interval List SAM header")?;
     }
     let mut baits = Vec::new();
     for (lineno, line_result) in reader.lines().enumerate() {
         let line = line_result
-            .with_context(|| format!("I/O error on Interval List line {}", lineno + 1))?;
+            .context_with(|| format!("I/O error on Interval List line {}", lineno + 1))?;
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         let fields: Vec<&str> = line.splitn(6, '\t').collect();
         if fields.len() < 5 {
-            bail!(
+            return Err(Error::parse(format!(
                 "Interval List line {} has fewer than 5 fields: {:?}",
                 lineno + 1,
                 line
-            );
+            )));
         }
         let chrom = fields[0].to_string();
         // Interval List is 1-based closed; convert to 0-based half-open.
-        let start_1: u64 = fields[1].parse().with_context(|| {
-            format!(
-                "Interval List line {}: invalid start '{}'",
-                lineno + 1,
-                fields[1]
+        let start_1: u64 = fields[1].parse().map_err(|e| {
+            Error::parse_with(
+                format!(
+                    "Interval List line {}: invalid start '{}'",
+                    lineno + 1,
+                    fields[1]
+                ),
+                e,
             )
         })?;
-        let end_1: u64 = fields[2].parse().with_context(|| {
-            format!(
-                "Interval List line {}: invalid end '{}'",
-                lineno + 1,
-                fields[2]
+        let end_1: u64 = fields[2].parse().map_err(|e| {
+            Error::parse_with(
+                format!(
+                    "Interval List line {}: invalid end '{}'",
+                    lineno + 1,
+                    fields[2]
+                ),
+                e,
             )
         })?;
         if start_1 == 0 {
-            bail!(
+            return Err(Error::parse(format!(
                 "Interval List line {}: start position is 0; Interval List coordinates are 1-based",
                 lineno + 1
-            );
+            )));
         }
         if start_1 > end_1 {
-            bail!(
+            return Err(Error::parse(format!(
                 "Interval List line {}: start ({}) > end ({})",
                 lineno + 1,
                 start_1,
                 end_1
-            );
+            )));
         }
         let start = start_1 - 1;
         let end = end_1;
@@ -306,7 +326,7 @@ pub fn parse_interval_list_reader<R: BufRead>(mut reader: R) -> Result<Vec<Bait>
 /// coordinates (e.g. GC content, homopolymers, RNAFold) still work.
 pub fn parse_fasta_baits(path: &Path) -> Result<Vec<Bait>> {
     let file =
-        File::open(path).with_context(|| format!("Cannot open FASTA file: {}", path.display()))?;
+        File::open(path).context_with(|| format!("Cannot open FASTA file: {}", path.display()))?;
     parse_fasta_baits_reader(BufReader::new(file))
 }
 
@@ -315,7 +335,7 @@ pub fn parse_fasta_baits_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
     let fasta_reader = fasta::Reader::new(reader);
     let mut baits = Vec::new();
     for result in fasta_reader.records() {
-        let record = result.with_context(|| "Error reading FASTA record")?;
+        let record = result.context_with(|| "Error reading FASTA record")?;
         let id = record.id();
         let desc = record.desc().unwrap_or("");
         let seq = String::from_utf8_lossy(record.seq()).into_owned();
@@ -329,7 +349,7 @@ pub fn parse_fasta_baits_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
 
         let (chrom, start, end, name) = match coord {
             Some((chrom, start, end)) => (chrom, start, end, id.to_string()),
-            None => ("unknown".to_string(), 0u64, seq_len, id.to_string()),
+            None => (UNLOCATED_CHROM.to_string(), 0u64, seq_len, id.to_string()),
         };
 
         baits.push(Bait::with_sequence(chrom, start, end, name, seq));
@@ -413,7 +433,7 @@ impl Target {
 
 /// Parse targets from a [`BufRead`] source, auto-detecting the format.
 ///
-/// FASTA is not a valid target format — targets must have explicit genomic
+/// FASTA is not a valid target format: targets must have explicit genomic
 /// coordinates in BED or Interval List form.
 pub fn parse_targets_reader<R: BufRead>(mut reader: R) -> Result<Vec<Target>> {
     let format = detect_format_reader(&mut reader)?;
@@ -421,7 +441,10 @@ pub fn parse_targets_reader<R: BufRead>(mut reader: R) -> Result<Vec<Target>> {
         IntervalFormat::Bed => parse_bed_reader(reader)?,
         IntervalFormat::IntervalList => parse_interval_list_reader(reader)?,
         IntervalFormat::Fasta => {
-            bail!("Target source appears to be FASTA; targets must be BED or Interval List")
+            return Err(Error::parse(
+                "Target source appears to be FASTA; targets must be BED or Interval List"
+                    .to_string(),
+            ));
         }
     };
     Ok(baits
@@ -432,18 +455,18 @@ pub fn parse_targets_reader<R: BufRead>(mut reader: R) -> Result<Vec<Target>> {
 
 /// Parse targets from a BED or Interval List file, auto-detecting the format.
 ///
-/// FASTA is not a valid target format — targets must have explicit genomic
+/// FASTA is not a valid target format: targets must have explicit genomic
 /// coordinates in BED or Interval List form.
 pub fn parse_targets(path: &Path) -> Result<Vec<Target>> {
     let file =
-        File::open(path).with_context(|| format!("Cannot open target file: {}", path.display()))?;
-    parse_targets_reader(BufReader::new(file)).with_context(|| format!("in {}", path.display()))
+        File::open(path).context_with(|| format!("Cannot open target file: {}", path.display()))?;
+    parse_targets_reader(BufReader::new(file)).context_with(|| format!("in {}", path.display()))
 }
 
 /// Compute the bait-centering metric for a bait relative to a target.
 ///
 /// Measures how centered the bait–target overlap is within the **bait**:
-/// 1.0 means the overlap is perfectly centred in the bait; the value falls
+/// 1.0 means the overlap is perfectly centered in the bait; the value falls
 /// toward 0.0 as the overlap shifts to one edge of the bait.
 ///
 /// This equation handles both ends of the size spectrum correctly:
@@ -800,7 +823,7 @@ mod tests {
 
     #[test]
     fn test_target_centering_large_target_bait_fully_covered() {
-        // Target larger than bait — bait sits anywhere inside it → always 1.0
+        // Target larger than bait: the bait sits anywhere inside it, so always 1.0
         let target = Target::new("chr1", 0, 600, "big");
 
         let bait_left = Bait::new("chr1", 0, 120, "left");
