@@ -14,7 +14,9 @@ use crate::metrics::{BaitGroupMetric, BaitMetric};
 /// Fill `target_name`, `target_interval` and `target_centering` on each metric that overlaps a target.
 ///
 /// A bait overlapping several targets lists all of them, comma-separated, and
-/// reports its best centering. This does not change `bait_score`.
+/// reports its best centering. Targets are not padded here; padding applies only
+/// to [`group_by_target`]. Earlier target fields are cleared first, and
+/// `bait_score` is not changed.
 pub fn assign_targets(metrics: &mut [BaitMetric], targets: &[Target]) {
     let lappers = index_by_chrom(
         targets
@@ -24,6 +26,9 @@ pub fn assign_targets(metrics: &mut [BaitMetric], targets: &[Target]) {
     );
 
     for metric in metrics.iter_mut() {
+        metric.target_name = None;
+        metric.target_interval = None;
+        metric.target_centering = None;
         let bait = located_bait(metric);
         let Some(lapper) = lappers.get(bait.chrom.as_str()) else {
             continue;
@@ -188,6 +193,16 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["big", "small"]);
         assert_eq!(metrics[0].target_centering, Some(1.0));
+    }
+
+    #[test]
+    fn test_assign_targets_clears_previous_assignment() {
+        let mut metrics = vec![metric("b", "chr1", 100, 200)];
+        assign_targets(&mut metrics, &[Target::new("chr1", 100, 200, "old")]);
+        assign_targets(&mut metrics, &[Target::new("chr1", 500, 600, "new")]);
+        assert!(metrics[0].target_name.is_none());
+        assert!(metrics[0].target_interval.is_none());
+        assert!(metrics[0].target_centering.is_none());
     }
 
     #[test]

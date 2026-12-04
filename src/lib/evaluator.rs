@@ -218,18 +218,22 @@ impl BaitEvaluator {
 
     /// Evaluate one bait with every configured component.
     ///
-    /// To evaluate many baits, prefer [`evaluate_all`](Self::evaluate_all), which
-    /// batches alignment and runs batches in parallel.
+    /// Fails like [`evaluate_all`](Self::evaluate_all) for invalid coordinates or a
+    /// contig missing from an index. To evaluate many baits, prefer `evaluate_all`,
+    /// which batches alignment and runs batches in parallel.
     pub fn evaluate(&self, bait: &Bait) -> Result<BaitMetric> {
-        let baits = self.with_sequences(std::slice::from_ref(bait))?;
+        let baits = std::slice::from_ref(bait);
+        validate_coordinates(baits)?;
+        self.validate_contigs(baits)?;
+        let baits = self.with_sequences(baits)?;
         let mut metrics = self.evaluate_batch(&baits)?;
         Ok(metrics.remove(0))
     }
 
     /// Evaluate `baits` and return one metric per bait, in input order.
     ///
-    /// Bait contigs are first checked against the mappability and RepBase
-    /// indexes so a naming mismatch fails before any work is done.
+    /// Bait coordinates, and bait contigs against the mappability and RepBase
+    /// indexes, are checked first so bad input fails before any work is done.
     pub fn evaluate_all(&self, baits: &[Bait]) -> Result<Vec<BaitMetric>> {
         self.evaluate_all_with_progress(baits, |_| {})
     }
@@ -245,8 +249,9 @@ impl BaitEvaluator {
     where
         F: Fn(usize) + Sync,
     {
+        validate_coordinates(baits)?;
+        self.validate_contigs(baits)?;
         let baits = self.with_sequences(baits)?;
-        self.validate_contigs(&baits)?;
 
         let run = |chunk: &[Bait]| -> Result<Vec<BaitMetric>> {
             let metrics = self.evaluate_batch(chunk)?;
@@ -292,7 +297,7 @@ impl BaitEvaluator {
             return Ok(());
         }
 
-        let check = |index: &'static str, path: &Path, names: HashSet<String>| -> Result<()> {
+        let check = |index: &'static str, path: &Path, names: &HashSet<String>| -> Result<()> {
             let missing: Vec<String> = contigs
                 .iter()
                 .filter(|c| !names.contains(**c))
@@ -439,8 +444,14 @@ impl BaitEvaluator {
             }
 
             if !bait.is_located()
-                && let Some(proxy) = metric.top_hit_bait()
+                && let Some(top) = hits.first()
             {
+                let proxy = Bait::new(
+                    &top.sseqid,
+                    u64::from(top.sstart.min(top.send)).saturating_sub(1),
+                    u64::from(top.sstart.max(top.send)),
+                    &bait.name,
+                );
                 if let Some(rb) = &self.repbase {
                     let features = rb.overlapping_features(&proxy).context_with(|| {
                         format!(
@@ -464,6 +475,22 @@ impl BaitEvaluator {
         }
         Ok(())
     }
+}
+
+/// Reject baits whose end precedes their start or whose length does not fit a `u32`.
+fn validate_coordinates(baits: &[Bait]) -> Result<()> {
+    for bait in baits {
+        match bait.end.checked_sub(bait.start) {
+            Some(len) if u32::try_from(len).is_ok() => {}
+            _ => {
+                return Err(Error::InvalidInput(format!(
+                    "Bait '{}' has invalid coordinates {}:{}-{}",
+                    bait.name, bait.chrom, bait.start, bait.end
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -790,6 +817,66 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_evaluate_rejects_missing_contig_like_evaluate_all() {
+        let evaluator = BaitEvaluator::builder()
+            .repbase(data("repbase.bed.gz"))
+            .build()
+            .unwrap();
+        let err = evaluator
+            .evaluate(&Bait::new("chr2", 0, 100, "b"))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::MissingContigs {
+                index: "RepBase",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_evaluate_rejects_reversed_coordinates() {
+        let evaluator = BaitEvaluator::builder().build().unwrap();
+        let err = evaluator
+            .evaluate(&Bait::new("chr1", 10, 9, "b"))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = evaluator
+            .evaluate_all(&[Bait::new("chr1", 0, u64::from(u32::MAX) + 1, "b")])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn test_evaluate_accepts_zero_length_bait() {
+        let evaluator = BaitEvaluator::builder().build().unwrap();
+        let metric = evaluator.evaluate(&Bait::new("chr1", 5, 5, "b")).unwrap();
+        assert_eq!(metric.bait_length, 0);
+    }
+
+    #[test]
+    fn test_aligner_keeps_colons_in_proxy_contig() {
+        let evaluator = BaitEvaluator::builder()
+            .aligner(FixedAligner(vec![hit(
+                "HLA-A*01:01:01:01",
+                101,
+                108,
+                1e-9,
+                100.0,
+            )]))
+            .build()
+            .unwrap();
+        let metric = evaluator
+            .evaluate(&Bait::with_sequence("unknown", 0, 8, "b", "ACGTACGT"))
+            .unwrap();
+        let proxy = metric.blast_proxy_bait.expect("proxy location");
+        assert_eq!(
+            (proxy.chrom.as_str(), proxy.start, proxy.end),
+            ("HLA-A*01:01:01:01", 100, 108)
+        );
     }
 
     #[test]

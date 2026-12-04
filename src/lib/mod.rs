@@ -124,9 +124,7 @@ pub(crate) fn on_path(program: &str) -> bool {
 
 #[cfg(unix)]
 fn is_executable(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    path.metadata()
-        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 #[cfg(not(unix))]
@@ -152,3 +150,20 @@ macro_rules! skip_if_missing {
 }
 #[cfg(test)]
 pub(crate) use skip_if_missing;
+
+#[cfg(test)]
+mod path_tests {
+    #[cfg(unix)]
+    #[test]
+    fn test_is_executable_requires_execute_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!super::is_executable(&tool));
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(super::is_executable(&tool));
+        assert!(!super::is_executable(dir.path()));
+    }
+}

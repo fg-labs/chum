@@ -172,7 +172,7 @@ impl Aligner for BlastnAligner {
             let idx: usize = hit
                 .qseqid
                 .parse()
-                .map_err(|_| Error::Parse(format!("Malformed query id: {}", hit.qseqid)))?;
+                .map_err(|e| Error::parse_with(format!("Malformed query id: {}", hit.qseqid), e))?;
             hits_by_index.entry(idx).or_default().push(hit);
         }
 
@@ -186,13 +186,8 @@ impl Aligner for BlastnAligner {
 pub(crate) fn sort_hits(hits: &mut [BlastHitFormat6]) {
     hits.sort_by(|a, b| {
         a.evalue
-            .partial_cmp(&b.evalue)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                b.pident
-                    .partial_cmp(&a.pident)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .total_cmp(&b.evalue)
+            .then_with(|| b.pident.total_cmp(&a.pident))
             .then_with(|| a.sseqid.cmp(&b.sseqid))
             .then_with(|| a.sstart.cmp(&b.sstart))
     });
@@ -203,8 +198,8 @@ pub(crate) fn sort_hits(hits: &mut [BlastHitFormat6]) {
 /// Checks for `.nsq` / `.nal` (BLAST v4), `.nsi` (BLAST v5), and sharded
 /// volume files `.00.nsq` (multi-volume databases such as `nt`).
 ///
-/// When `db_path` is `None`, also reads `$BLASTDB` from the environment and
-/// checks there as well.
+/// When `db_path` is `None`, also searches every directory listed in `$BLASTDB`,
+/// which may hold several paths separated as in `$PATH`.
 pub fn database_exists(db: &str, db_path: Option<&Path>) -> bool {
     // Single-volume extensions (v4 and v5).
     let exts = ["nsq", "nal", "nsi"];
@@ -217,8 +212,8 @@ pub fn database_exists(db: &str, db_path: Option<&Path>) -> bool {
             paths.push(p.to_path_buf());
         } else {
             // Fall back to $BLASTDB when no explicit path is given.
-            if let Ok(blastdb) = std::env::var("BLASTDB") {
-                paths.push(PathBuf::from(blastdb));
+            if let Some(blastdb) = std::env::var_os("BLASTDB") {
+                paths.extend(std::env::split_paths(&blastdb));
             }
             // Also check the current directory / relative path.
             paths.push(PathBuf::new());
@@ -369,6 +364,32 @@ mod tests {
     }
 
     #[test]
+    fn test_sort_hits_places_nan_evalue_last() {
+        let make_hit = |sseqid: &str, evalue: f64| BlastHitFormat6 {
+            qseqid: "0".to_string(),
+            sseqid: sseqid.to_string(),
+            pident: 100.0,
+            length: 100,
+            mismatch: 0,
+            gapopen: 0,
+            qstart: 1,
+            qend: 100,
+            sstart: 1,
+            send: 100,
+            evalue,
+            bitscore: 200.0,
+        };
+        let mut hits = [
+            make_hit("nan", f64::NAN),
+            make_hit("worse", 1e-2),
+            make_hit("best", 1e-9),
+        ];
+        sort_hits(&mut hits);
+        let order: Vec<&str> = hits.iter().map(|h| h.sseqid.as_str()).collect();
+        assert_eq!(order, ["best", "worse", "nan"]);
+    }
+
+    #[test]
     fn test_blast_hit_sort_by_pident_when_evalue_equal() {
         // Two hits with equal evalue; the one with higher pident should sort first.
         let mut hits = [
@@ -448,14 +469,16 @@ mod tests {
 
     #[test]
     fn test_database_exists_with_blastdb_env() {
+        let empty = tempfile::TempDir::new().unwrap();
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::File::create(dir.path().join("envdb.nsq")).unwrap();
+        let blastdb = std::env::join_paths([empty.path(), dir.path()]).unwrap();
         // Override BLASTDB for this test (safe under --test-threads 1).
         let prev = std::env::var("BLASTDB").ok();
         // SAFETY: test runs with --test-threads 1 (tarpaulin enforces this);
         // no other thread is reading the environment concurrently.
         unsafe {
-            std::env::set_var("BLASTDB", dir.path().to_str().unwrap());
+            std::env::set_var("BLASTDB", &blastdb);
         }
         let found = database_exists("envdb", None);
         unsafe {

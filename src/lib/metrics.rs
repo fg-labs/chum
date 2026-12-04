@@ -295,13 +295,15 @@ pub(crate) fn apply_repbase(metric: &mut BaitMetric, features: Vec<String>) {
 
 impl BaitMetric {
     /// Parse the top-hit interval (1-based closed `chrom:start-end`) into a 0-based [`Bait`].
+    ///
+    /// The contig name may itself contain colons, as HLA contigs do.
     pub(crate) fn top_hit_bait(&self) -> Option<Bait> {
         let interval = self.blast_top_hit_interval.as_deref()?;
-        let (chrom, range) = interval.split_once(':')?;
+        let (chrom, range) = interval.rsplit_once(':')?;
         let (start1, end1) = range.split_once('-')?;
         let start: u64 = start1.parse::<u64>().ok()?.checked_sub(1)?;
         let end: u64 = end1.parse().ok()?;
-        if start > end {
+        if start >= end {
             return None;
         }
         Some(Bait::new(chrom, start, end, &self.bait_name))
@@ -819,12 +821,14 @@ fn write_tsv<W: Write, T: Serialize>(writer: W, records: &[T]) -> Result<()> {
 
 /// Write [`BaitMetric`] records as a tab-separated table with a header row.
 ///
-/// Unset fields are written as empty values.
+/// Unset fields are written as empty values. An empty slice writes nothing, not even the header.
 pub fn write_metrics_tsv<W: Write>(writer: W, metrics: &[BaitMetric]) -> Result<()> {
     write_tsv(writer, metrics)
 }
 
 /// Write [`BaitGroupMetric`] records as a tab-separated table with a header row.
+///
+/// An empty slice writes nothing, not even the header.
 pub fn write_group_metrics_tsv<W: Write>(writer: W, metrics: &[BaitGroupMetric]) -> Result<()> {
     write_tsv(writer, metrics)
 }
@@ -845,6 +849,17 @@ mod tests {
     }
 
     #[test]
+    fn test_top_hit_bait_keeps_colons_in_contig_name() {
+        let mut m = BaitMetric::from_position("b".to_string(), "unknown", 0, 100);
+        m.blast_top_hit_interval = Some("HLA-A*01:01:01:01:101-200".to_string());
+        let bait = m.top_hit_bait().unwrap();
+        assert_eq!(
+            (bait.chrom.as_str(), bait.start, bait.end),
+            ("HLA-A*01:01:01:01", 100, 200)
+        );
+    }
+
+    #[test]
     fn test_top_hit_bait_single_base_interval() {
         let mut m = BaitMetric::from_position("b".to_string(), "chr1", 0, 1);
         m.blast_top_hit_interval = Some("chrX:50-50".to_string());
@@ -859,7 +874,12 @@ mod tests {
     fn test_top_hit_bait_invalid_intervals_return_none() {
         let mut m = BaitMetric::from_position("b".to_string(), "chr1", 0, 100);
         assert!(m.top_hit_bait().is_none());
-        for bad in ["not-a-valid-interval", "chr1:200-100", "chr1:0-100"] {
+        for bad in [
+            "not-a-valid-interval",
+            "chr1:200-100",
+            "chr1:51-50",
+            "chr1:0-100",
+        ] {
             m.blast_top_hit_interval = Some(bad.to_string());
             assert!(m.top_hit_bait().is_none(), "{bad} should not parse");
         }

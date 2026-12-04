@@ -263,6 +263,7 @@ impl RnaFoldProcess {
     ///   1. The input sequence echoed back (or the header)
     ///   2. The structure + MFE: `"((...)). (-7.40)"`
     pub(crate) fn fold(&mut self, sequence: &str) -> Result<FoldResult> {
+        check_single_record(sequence)?;
         let stdin = self
             .stdin
             .as_mut()
@@ -315,6 +316,24 @@ impl Drop for RnaFoldProcess {
     }
 }
 
+/// Reject input that RNAfold would not read as exactly one sequence record.
+///
+/// RNAfold skips blank lines, treats `>` lines as headers and stops at `@`, so
+/// such input would leave the reply unread or out of step with the next call.
+fn check_single_record(sequence: &str) -> Result<()> {
+    let invalid = sequence.is_empty()
+        || sequence.starts_with(['>', '@'])
+        || sequence
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control());
+    if invalid {
+        return Err(Error::InvalidInput(format!(
+            "Cannot fold {sequence:?}: RNAfold needs one non-empty line without whitespace"
+        )));
+    }
+    Ok(())
+}
+
 /// The result of folding a single nucleotide sequence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoldResult {
@@ -329,12 +348,12 @@ pub(crate) fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
     let line = line.trim();
     let last_space = line
         .rfind(" (")
-        .ok_or_else(|| Error::Parse(format!("Unexpected RNAfold line: {:?}", line)))?;
+        .ok_or_else(|| Error::parse(format!("Unexpected RNAfold line: {:?}", line)))?;
     let structure = line[..last_space].trim().to_string();
     let mfe_str = line[last_space + 2..].trim_end_matches(')').trim();
     let mfe: f64 = mfe_str
         .parse()
-        .map_err(|e| Error::Parse(format!("Cannot parse MFE from {:?}: {e}", line)))?;
+        .map_err(|e| Error::parse_with(format!("Cannot parse MFE from {:?}", line), e))?;
     Ok(FoldResult {
         structure,
         min_free_energy: mfe,
@@ -345,6 +364,27 @@ pub(crate) fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
 mod tests {
     use super::*;
     use crate::skip_if_missing;
+
+    #[test]
+    fn test_check_single_record_rejects_unsafe_input() {
+        for bad in ["", "ACGT\nACGT", "ACGT\r", "AC GT", ">ACGT", "@ACGT", "\t"] {
+            assert!(
+                matches!(check_single_record(bad), Err(Error::InvalidInput(_))),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(check_single_record("ACGTacgtN").is_ok());
+    }
+
+    #[test]
+    fn test_rnafold_survives_rejected_input_if_available() {
+        skip_if_missing!("RNAfold");
+        let folder = RnaFold::spawn(65.0, ParFile::DnaMathews2004).expect("spawn failed");
+        assert!(folder.fold("").is_err());
+        assert!(folder.fold("ACGT\nACGT").is_err());
+        let result = folder.fold("GCGCGCTTTTGCGCGC").expect("fold failed");
+        assert_eq!(result.structure.len(), 16);
+    }
 
     #[test]
     fn test_parse_rnafold_line_unfolded() {

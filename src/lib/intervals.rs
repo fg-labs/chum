@@ -118,7 +118,7 @@ pub fn detect_format_reader<R: BufRead>(reader: &mut R) -> Result<IntervalFormat
         .fill_buf()
         .context_with(|| "I/O error peeking interval source")?;
     if buf.is_empty() {
-        return Err(Error::Parse("Interval source is empty".to_string()));
+        return Err(Error::parse("Interval source is empty".to_string()));
     }
     Ok(match buf[0] {
         b'@' => IntervalFormat::IntervalList,
@@ -182,7 +182,7 @@ pub fn parse_bed_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
         }
         let fields: Vec<&str> = line.splitn(7, '\t').collect();
         if fields.len() < 3 {
-            return Err(Error::Parse(format!(
+            return Err(Error::parse(format!(
                 "BED line {} has fewer than 3 fields: {:?}",
                 lineno + 1,
                 line
@@ -190,21 +190,19 @@ pub fn parse_bed_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
         }
         let chrom = fields[0].to_string();
         let start: u64 = fields[1].parse().map_err(|e| {
-            Error::Parse(format!(
-                "BED line {}: invalid start '{}': {e}",
-                lineno + 1,
-                fields[1]
-            ))
+            Error::parse_with(
+                format!("BED line {}: invalid start '{}'", lineno + 1, fields[1]),
+                e,
+            )
         })?;
         let end: u64 = fields[2].parse().map_err(|e| {
-            Error::Parse(format!(
-                "BED line {}: invalid end '{}': {e}",
-                lineno + 1,
-                fields[2]
-            ))
+            Error::parse_with(
+                format!("BED line {}: invalid end '{}'", lineno + 1, fields[2]),
+                e,
+            )
         })?;
         if start > end {
-            return Err(Error::Parse(format!(
+            return Err(Error::parse(format!(
                 "BED line {}: start ({}) > end ({})",
                 lineno + 1,
                 start,
@@ -261,7 +259,7 @@ pub fn parse_interval_list_reader<R: BufRead>(mut reader: R) -> Result<Vec<Bait>
         }
         let fields: Vec<&str> = line.splitn(6, '\t').collect();
         if fields.len() < 5 {
-            return Err(Error::Parse(format!(
+            return Err(Error::parse(format!(
                 "Interval List line {} has fewer than 5 fields: {:?}",
                 lineno + 1,
                 line
@@ -270,27 +268,33 @@ pub fn parse_interval_list_reader<R: BufRead>(mut reader: R) -> Result<Vec<Bait>
         let chrom = fields[0].to_string();
         // Interval List is 1-based closed; convert to 0-based half-open.
         let start_1: u64 = fields[1].parse().map_err(|e| {
-            Error::Parse(format!(
-                "Interval List line {}: invalid start '{}': {e}",
-                lineno + 1,
-                fields[1]
-            ))
+            Error::parse_with(
+                format!(
+                    "Interval List line {}: invalid start '{}'",
+                    lineno + 1,
+                    fields[1]
+                ),
+                e,
+            )
         })?;
         let end_1: u64 = fields[2].parse().map_err(|e| {
-            Error::Parse(format!(
-                "Interval List line {}: invalid end '{}': {e}",
-                lineno + 1,
-                fields[2]
-            ))
+            Error::parse_with(
+                format!(
+                    "Interval List line {}: invalid end '{}'",
+                    lineno + 1,
+                    fields[2]
+                ),
+                e,
+            )
         })?;
         if start_1 == 0 {
-            return Err(Error::Parse(format!(
+            return Err(Error::parse(format!(
                 "Interval List line {}: start position is 0; Interval List coordinates are 1-based",
                 lineno + 1
             )));
         }
         if start_1 > end_1 {
-            return Err(Error::Parse(format!(
+            return Err(Error::parse(format!(
                 "Interval List line {}: start ({}) > end ({})",
                 lineno + 1,
                 start_1,
@@ -437,7 +441,7 @@ pub fn parse_targets_reader<R: BufRead>(mut reader: R) -> Result<Vec<Target>> {
         IntervalFormat::Bed => parse_bed_reader(reader)?,
         IntervalFormat::IntervalList => parse_interval_list_reader(reader)?,
         IntervalFormat::Fasta => {
-            return Err(Error::Parse(
+            return Err(Error::parse(
                 "Target source appears to be FASTA; targets must be BED or Interval List"
                     .to_string(),
             ));

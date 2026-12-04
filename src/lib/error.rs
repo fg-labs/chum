@@ -19,8 +19,18 @@ pub enum Error {
     },
 
     /// An input record or file could not be parsed.
+    #[error("{message}")]
+    Parse {
+        /// What could not be parsed.
+        message: String,
+        /// The underlying parse error, when there is one.
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
+    /// An in-memory input is invalid, such as a bait whose end precedes its start.
     #[error("{0}")]
-    Parse(String),
+    InvalidInput(String),
 
     /// A tab-separated file could not be read or written.
     #[error(transparent)]
@@ -106,6 +116,23 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn parse(message: impl Into<String>) -> Self {
+        Error::Parse {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    pub(crate) fn parse_with(
+        message: impl Into<String>,
+        source: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        Error::Parse {
+            message: message.into(),
+            source: Some(source.into()),
+        }
+    }
+
     /// Wrap any error from a caller-supplied backend.
     pub fn backend(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Error::Backend(error.into())
@@ -178,6 +205,25 @@ mod tests {
     fn test_backend_error_is_transparent() {
         let err = Error::backend("custom folder failed");
         assert_eq!(err.to_string(), "custom folder failed");
+    }
+
+    #[test]
+    fn test_backend_error_can_be_downcast() {
+        let err = Error::backend(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        let Error::Backend(inner) = &err else {
+            panic!("expected a backend error");
+        };
+        let io = inner.downcast_ref::<std::io::Error>().unwrap();
+        assert_eq!(io.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn test_parse_error_keeps_its_cause() {
+        let cause = "x".parse::<u64>().unwrap_err();
+        let err = Error::parse_with("BED line 1: invalid start 'x'", cause);
+        assert_eq!(err.to_string(), "BED line 1: invalid start 'x'");
+        let source = std::error::Error::source(&err).unwrap();
+        assert!(source.downcast_ref::<std::num::ParseIntError>().is_some());
     }
 
     #[test]

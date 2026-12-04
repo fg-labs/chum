@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::error::{Error, Result, ResultExt};
 
@@ -24,6 +25,7 @@ use noodles::tabix;
 #[derive(Debug)]
 pub(crate) struct RepBaseReader {
     path: PathBuf,
+    names: OnceLock<HashSet<String>>,
 }
 
 impl RepBaseReader {
@@ -53,6 +55,7 @@ impl RepBaseReader {
         }
         Ok(RepBaseReader {
             path: path.to_path_buf(),
+            names: OnceLock::new(),
         })
     }
 
@@ -66,21 +69,25 @@ impl RepBaseReader {
     /// Used to validate bait contigs up front so a missing contig or naming mismatch
     /// (e.g. `chr1` vs `1`) fails fast with a clear message, rather than erroring
     /// mid-run on the first affected bait.
-    pub(crate) fn reference_names(&self) -> Result<HashSet<String>> {
+    pub(crate) fn reference_names(&self) -> Result<&HashSet<String>> {
+        if let Some(names) = self.names.get() {
+            return Ok(names);
+        }
         let reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)
             .context_with(|| format!("Cannot open tabix file: {}", self.path.display()))?;
         let header = reader.index().header().ok_or_else(|| {
-            Error::Parse(format!(
+            Error::parse(format!(
                 "Tabix index has no header: {}",
                 self.path.display()
             ))
         })?;
-        Ok(header
+        let names = header
             .reference_sequence_names()
             .iter()
             .map(|name| name.to_string())
-            .collect())
+            .collect();
+        Ok(self.names.get_or_init(|| names))
     }
 
     /// Return a sorted list of feature names overlapping `bait`.
@@ -88,7 +95,7 @@ impl RepBaseReader {
         let region_str = format!("{}:{}-{}", bait.chrom, bait.start + 1, bait.end);
         let region: Region = region_str
             .parse()
-            .map_err(|e| Error::Parse(format!("Invalid region string: {region_str}: {e}")))?;
+            .map_err(|e| Error::parse_with(format!("Invalid region string: {region_str}"), e))?;
 
         let mut reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)

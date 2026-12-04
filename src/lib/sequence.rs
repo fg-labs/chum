@@ -22,10 +22,10 @@ use crate::error::{Error, Result};
 /// assert_eq!(reverse_complement("acgt").unwrap(), "acgt");
 /// ```
 pub fn reverse_complement(seq: &str) -> Result<String> {
-    String::from_utf8(bio::alphabets::dna::revcomp(seq.as_bytes())).map_err(|_| {
-        Error::Parse(
-            "reverse complement produced non-UTF-8 output; the sequence contains non-ASCII bytes"
-                .to_string(),
+    String::from_utf8(bio::alphabets::dna::revcomp(seq.as_bytes())).map_err(|e| {
+        Error::parse_with(
+            "reverse complement produced non-UTF-8 output; the sequence contains non-ASCII bytes",
+            e,
         )
     })
 }

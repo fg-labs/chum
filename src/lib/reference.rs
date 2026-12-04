@@ -48,10 +48,7 @@ impl Reference {
             });
         }
         let reader = IndexedReader::from_file(&path).map_err(|e| {
-            Error::Parse(format!(
-                "Cannot open indexed FASTA: {}: {e:#}",
-                path.display()
-            ))
+            Error::parse_with(format!("Cannot open indexed FASTA: {}", path.display()), e)
         })?;
         Ok(Reference {
             path,
