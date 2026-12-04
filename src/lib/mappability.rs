@@ -24,7 +24,7 @@ use noodles::tabix;
 ///
 /// [`scores_for_bait`]: MappabilityReader::scores_for_bait
 #[derive(Debug)]
-pub struct MappabilityReader {
+pub(crate) struct MappabilityReader {
     path: PathBuf,
 }
 
@@ -32,7 +32,7 @@ impl MappabilityReader {
     /// Open a tabix-indexed bgzf-compressed bedGraph file.
     ///
     /// Expects a `{path}.tbi` index file alongside the compressed file.
-    pub fn new(path: &Path) -> Result<Self> {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Err(Error::FileNotFound {
                 kind: "Mappability",
@@ -68,7 +68,7 @@ impl MappabilityReader {
     /// Used to validate bait contigs up front so a missing contig or naming mismatch
     /// (e.g. `chr1` vs `1`) fails fast with a clear message, rather than erroring
     /// mid-run on the first affected bait.
-    pub fn reference_names(&self) -> Result<HashSet<String>> {
+    pub(crate) fn reference_names(&self) -> Result<HashSet<String>> {
         let reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)
             .context_with(|| format!("Cannot open tabix file: {}", self.path.display()))?;
@@ -88,7 +88,7 @@ impl MappabilityReader {
     /// Extract per-base mappability scores for a given bait interval via tabix query.
     ///
     /// Each bedGraph record overlapping the bait is expanded to per-base scores.
-    pub fn scores_for_bait(&self, bait: &Bait) -> Result<Vec<f64>> {
+    pub(crate) fn scores_for_bait(&self, bait: &Bait) -> Result<Vec<f64>> {
         let region_str = format!("{}:{}-{}", bait.chrom, bait.start + 1, bait.end);
         let region: Region = region_str
             .parse()

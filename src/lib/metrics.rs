@@ -10,7 +10,7 @@ use crate::intervals::Bait;
 use crate::sequence::is_mito_chrom;
 
 /// Serialize an `Option<T>` as an empty string when `None`, or the value when `Some`.
-pub fn serialize_option<S, T>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
+pub(crate) fn serialize_option<S, T>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
     T: Serialize,
@@ -206,7 +206,7 @@ pub struct BaitMetric {
 ///
 /// The bait's own interval is used to determine whether the top hit "matches"
 /// (exact same position) or "overlaps" (any overlap with bait).
-pub fn apply_blast_hits(metric: &mut BaitMetric, bait: &Bait, hits: &[BlastHitFormat6]) {
+pub(crate) fn apply_blast_hits(metric: &mut BaitMetric, bait: &Bait, hits: &[BlastHitFormat6]) {
     metric.blast_hits = Some(hits.len() as u32);
 
     if let Some(top) = hits.first() {
@@ -255,7 +255,7 @@ pub fn apply_blast_hits(metric: &mut BaitMetric, bait: &Bait, hits: &[BlastHitFo
 /// Compute mappability summary statistics and populate the relevant fields on `metric`.
 ///
 /// Does nothing when the scores vector is empty.
-pub fn apply_mappability(metric: &mut BaitMetric, scores: &[f64]) {
+pub(crate) fn apply_mappability(metric: &mut BaitMetric, scores: &[f64]) {
     if scores.is_empty() {
         return;
     }
@@ -279,13 +279,13 @@ pub fn apply_mappability(metric: &mut BaitMetric, scores: &[f64]) {
 }
 
 /// The separator used to join multiple RepBase feature names.
-pub const REPBASE_FEATURE_SEPARATOR: &str = ",";
+pub(crate) const REPBASE_FEATURE_SEPARATOR: &str = ",";
 
 /// Populate the `rep_base_features` field on `metric` from overlapping feature names.
 ///
 /// Sets the field to `None` when there are no overlapping features, or to a
 /// comma-joined sorted string otherwise.
-pub fn apply_repbase(metric: &mut BaitMetric, features: Vec<String>) {
+pub(crate) fn apply_repbase(metric: &mut BaitMetric, features: Vec<String>) {
     if features.is_empty() {
         metric.rep_base_features = None;
     } else {

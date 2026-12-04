@@ -33,10 +33,10 @@ pub const RNA_TURNER2004_PAR: &[u8] = include_bytes!("data/rna_turner2004.par");
 
 /// A bundled ViennaRNA thermodynamic parameter file.
 ///
-/// Each variant corresponds to a PAR file vendored into the binary. Use
-/// [`ParFile::bytes`] to obtain the raw bytes for passing to
-/// [`RnaFoldProcess::spawn`], or [`ParFile::file_name`] to get the canonical
-/// file name for display purposes.
+/// Each variant corresponds to a PAR file vendored into the binary and is
+/// passed to [`RnaFold::spawn`]. Use [`ParFile::bytes`] for the raw file, for
+/// example to configure an in-process folder, and [`ParFile::file_name`] for
+/// its canonical name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum ParFile {
@@ -196,7 +196,7 @@ impl Folder for RnaFold {
 }
 
 /// An active RNAfold subprocess.
-pub struct RnaFoldProcess {
+pub(crate) struct RnaFoldProcess {
     child: Child,
     /// `Option` so `Drop` can take ownership to close stdin before killing the process.
     stdin: Option<ChildStdin>,
@@ -209,10 +209,10 @@ pub struct RnaFoldProcess {
 impl RnaFoldProcess {
     /// Spawn an `RNAfold` process at the given temperature (°C).
     ///
-    /// `param_content` — raw bytes of a ViennaRNA parameter file to pass via
+    /// The `param_content` argument holds the raw bytes of a ViennaRNA parameter file to pass via
     /// `--paramFile`. Use [`DNA_MATHEWS2004_PAR`] for DNA thermodynamics (the
     /// recommended default) or `None` to rely on RNAfold's built-in RNA defaults.
-    pub fn spawn(temp: f64, param_content: Option<&[u8]>) -> Result<Self> {
+    pub(crate) fn spawn(temp: f64, param_content: Option<&[u8]>) -> Result<Self> {
         let mut cmd = Command::new("RNAfold");
         cmd.arg("--noPS").arg(format!("--temp={}", temp));
 
@@ -262,7 +262,7 @@ impl RnaFoldProcess {
     /// Write `sequence\n` then read two lines:
     ///   1. The input sequence echoed back (or the header)
     ///   2. The structure + MFE: `"((...)). (-7.40)"`
-    pub fn fold(&mut self, sequence: &str) -> Result<FoldResult> {
+    pub(crate) fn fold(&mut self, sequence: &str) -> Result<FoldResult> {
         let stdin = self
             .stdin
             .as_mut()
@@ -299,7 +299,7 @@ impl RnaFoldProcess {
     }
 
     /// Return the temperature the process was started with.
-    pub fn temp(&self) -> f64 {
+    pub(crate) fn temp(&self) -> f64 {
         self.temp
     }
 }
@@ -325,7 +325,7 @@ pub struct FoldResult {
 }
 
 /// Parse a single RNAfold output line `"structure (mfe)"` without spawning a process.
-pub fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
+pub(crate) fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
     let line = line.trim();
     let last_space = line
         .rfind(" (")

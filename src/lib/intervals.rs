@@ -102,7 +102,7 @@ pub enum IntervalFormat {
     Bed,
     /// Picard/GATK Interval List format (SAM header + 1-based closed records).
     IntervalList,
-    /// FASTA format — coordinates extracted from `>name chrom:start-end` headers.
+    /// FASTA format, with coordinates extracted from `>name chrom:start-end` headers.
     Fasta,
 }
 
@@ -429,7 +429,7 @@ impl Target {
 
 /// Parse targets from a [`BufRead`] source, auto-detecting the format.
 ///
-/// FASTA is not a valid target format — targets must have explicit genomic
+/// FASTA is not a valid target format: targets must have explicit genomic
 /// coordinates in BED or Interval List form.
 pub fn parse_targets_reader<R: BufRead>(mut reader: R) -> Result<Vec<Target>> {
     let format = detect_format_reader(&mut reader)?;
@@ -451,7 +451,7 @@ pub fn parse_targets_reader<R: BufRead>(mut reader: R) -> Result<Vec<Target>> {
 
 /// Parse targets from a BED or Interval List file, auto-detecting the format.
 ///
-/// FASTA is not a valid target format — targets must have explicit genomic
+/// FASTA is not a valid target format: targets must have explicit genomic
 /// coordinates in BED or Interval List form.
 pub fn parse_targets(path: &Path) -> Result<Vec<Target>> {
     let file =
@@ -462,7 +462,7 @@ pub fn parse_targets(path: &Path) -> Result<Vec<Target>> {
 /// Compute the bait-centering metric for a bait relative to a target.
 ///
 /// Measures how centered the bait–target overlap is within the **bait**:
-/// 1.0 means the overlap is perfectly centred in the bait; the value falls
+/// 1.0 means the overlap is perfectly centered in the bait; the value falls
 /// toward 0.0 as the overlap shifts to one edge of the bait.
 ///
 /// This equation handles both ends of the size spectrum correctly:

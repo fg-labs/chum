@@ -1,13 +1,101 @@
-//! `chumlib` — hybrid selection bait evaluation library.
+//! *In silico* evaluation of hybrid selection (capture) baits.
+//!
+//! The `chumlib` crate computes per-bait quality metrics ([`BaitMetric`]) and per-target
+//! aggregates ([`BaitGroupMetric`]) for baits held in memory. It powers the
+//! `chum` command-line tool; build with `default-features = false` to use it as
+//! a library without the CLI dependencies.
+//!
+//! A [`BaitEvaluator`] is built once from optional components and reused:
+//!
+//! | Component            | Builder method                                     | Metrics                           |
+//! |----------------------|----------------------------------------------------|-----------------------------------|
+//! | Bait sequence        | (on the [`Bait`])                                  | GC content, masking, homopolymers |
+//! | Reference FASTA      | [`reference`](BaitEvaluatorBuilder::reference)     | sequences for baits without one   |
+//! | Mappability bedGraph | [`mappability`](BaitEvaluatorBuilder::mappability) | per-base mappability summary      |
+//! | RepBase BED          | [`repbase`](BaitEvaluatorBuilder::repbase)         | overlapping repeat names          |
+//! | [`Aligner`]          | [`aligner`](BaitEvaluatorBuilder::aligner)         | BLAST hit counts and off-targets  |
+//! | [`Folder`]           | [`folder`](BaitEvaluatorBuilder::folder)           | minimum free energy and structure |
+//! | [`Scorer`]           | [`scorer`](BaitEvaluatorBuilder::scorer)           | `bait_score` ([`DefaultScorer`])  |
+//!
+//! The default aligner and folder, [`BlastnAligner`] and [`RnaFold`], run the
+//! `blastn` and `RNAfold` programs. Implement [`Aligner`] or [`Folder`] to use
+//! other backends, and [`Scorer`] (or pass a closure) to replace the score.
+//!
+//! # Example
+//!
+//! Evaluate baits in memory, assign them to targets and aggregate per target:
+//!
+//! ```
+//! use chumlib::{
+//!     Bait, BaitEvaluator, FoldResult, Folder, Result, Target, assign_targets, group_by_target,
+//! };
+//!
+//! /// A stand-in for an in-process folding library.
+//! struct Unstructured;
+//!
+//! impl Folder for Unstructured {
+//!     fn fold(&self, sequence: &str) -> Result<FoldResult> {
+//!         Ok(FoldResult { structure: ".".repeat(sequence.len()), min_free_energy: 0.0 })
+//!     }
+//!
+//!     fn temperature(&self) -> f64 {
+//!         65.0
+//!     }
+//! }
+//!
+//! let evaluator = BaitEvaluator::builder()
+//!     .folder(Unstructured)
+//!     .threads(2)
+//!     .build()?;
+//!
+//! let mut minus = Bait::with_sequence("chr1", 1_100, 1_160, "bait-2", "ACGTTGCA".repeat(15));
+//! minus.strand = Some('-');
+//! let baits = vec![
+//!     Bait::with_sequence("chr1", 1_000, 1_060, "bait-1", "GATTACAGC".repeat(10)),
+//!     minus,
+//! ];
+//!
+//! let mut metrics = evaluator.evaluate_all(&baits)?;
+//! assert_eq!(metrics[0].bait_name, "bait-1");
+//! assert_eq!(metrics[1].strand.as_deref(), Some("-"));
+//! assert!(metrics.iter().all(|m| m.bait_score.is_some()));
+//!
+//! let targets = vec![Target::new("chr1", 1_020, 1_140, "exon-1")];
+//! assign_targets(&mut metrics, &targets);
+//! let groups = group_by_target(&metrics, &targets, 0);
+//! assert_eq!(groups[0].num_baits, 2);
+//! # Ok::<(), chumlib::Error>(())
+//! ```
+//!
+//! With every component configured from files and the default subprocess backends:
+//!
+//! ```no_run
+//! use chumlib::{BaitEvaluator, BlastnAligner, ParFile, RnaFold};
+//!
+//! let evaluator = BaitEvaluator::builder()
+//!     .reference("hs38.fa")
+//!     .mappability("k36.umap.bedgraph.gz")
+//!     .repbase("hs38_rmsk.bed.gz")
+//!     .aligner(BlastnAligner::new("hs38", Some("/data/blast".into()))?.with_threads(2))
+//!     .folder(RnaFold::spawn(65.0, ParFile::DnaMathews2004)?)
+//!     .threads(8)
+//!     .build()?;
+//! # Ok::<(), chumlib::Error>(())
+//! ```
+//!
+//! # Features
+//!
+//! - `cli` (default): the dependencies of the `chum` binary. Library users can
+//!   disable it with `default-features = false`.
 #![warn(missing_docs)]
 
 pub mod blast;
 mod error;
 pub mod evaluator;
 pub mod intervals;
-pub mod mappability;
+mod mappability;
 pub mod metrics;
-pub mod repbase;
+mod repbase;
 pub mod rnafold;
 pub mod score;
 pub mod sequence;

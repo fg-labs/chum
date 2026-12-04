@@ -22,7 +22,7 @@ use noodles::tabix;
 ///
 /// [`overlapping_features`]: RepBaseReader::overlapping_features
 #[derive(Debug)]
-pub struct RepBaseReader {
+pub(crate) struct RepBaseReader {
     path: PathBuf,
 }
 
@@ -30,7 +30,7 @@ impl RepBaseReader {
     /// Open a tabix-indexed bgzf-compressed BED file.
     ///
     /// Expects a `{path}.tbi` index file alongside the compressed file.
-    pub fn new(path: &Path) -> Result<Self> {
+    pub(crate) fn new(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Err(Error::FileNotFound {
                 kind: "RepBase",
@@ -66,7 +66,7 @@ impl RepBaseReader {
     /// Used to validate bait contigs up front so a missing contig or naming mismatch
     /// (e.g. `chr1` vs `1`) fails fast with a clear message, rather than erroring
     /// mid-run on the first affected bait.
-    pub fn reference_names(&self) -> Result<HashSet<String>> {
+    pub(crate) fn reference_names(&self) -> Result<HashSet<String>> {
         let reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)
             .context_with(|| format!("Cannot open tabix file: {}", self.path.display()))?;
@@ -84,7 +84,7 @@ impl RepBaseReader {
     }
 
     /// Return a sorted list of feature names overlapping `bait`.
-    pub fn overlapping_features(&self, bait: &Bait) -> Result<Vec<String>> {
+    pub(crate) fn overlapping_features(&self, bait: &Bait) -> Result<Vec<String>> {
         let region_str = format!("{}:{}-{}", bait.chrom, bait.start + 1, bait.end);
         let region: Region = region_str
             .parse()
