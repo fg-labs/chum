@@ -477,11 +477,12 @@ impl BaitEvaluator {
     }
 }
 
-/// Reject baits whose end precedes their start or whose length does not fit a `u32`.
+/// Reject baits whose end precedes their start, whose length does not fit a `u32`, or whose
+/// one-based start does not fit a `u64`.
 fn validate_coordinates(baits: &[Bait]) -> Result<()> {
     for bait in baits {
         match bait.end.checked_sub(bait.start) {
-            Some(len) if u32::try_from(len).is_ok() => {}
+            Some(len) if u32::try_from(len).is_ok() && bait.start.checked_add(1).is_some() => {}
             _ => {
                 return Err(Error::InvalidInput(format!(
                     "Bait '{}' has invalid coordinates {}:{}-{}",
@@ -846,6 +847,10 @@ mod tests {
         assert!(matches!(err, Error::InvalidInput(_)));
         let err = evaluator
             .evaluate_all(&[Bait::new("chr1", 0, u64::from(u32::MAX) + 1, "b")])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+        let err = evaluator
+            .evaluate(&Bait::new("chr1", u64::MAX, u64::MAX, "b"))
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
     }
