@@ -37,7 +37,8 @@ pub const RNA_TURNER2004_PAR: &[u8] = include_bytes!("data/rna_turner2004.par");
 /// [`ParFile::bytes`] to obtain the raw bytes for passing to
 /// [`RnaFoldProcess::spawn`], or [`ParFile::file_name`] to get the canonical
 /// file name for display purposes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum ParFile {
     /// DNA Mathews 1999 parameters.
     DnaMathews1999,
@@ -57,6 +58,17 @@ pub enum ParFile {
 }
 
 impl ParFile {
+    /// Every variant, in declaration order.
+    pub const ALL: [ParFile; 7] = [
+        ParFile::DnaMathews1999,
+        ParFile::DnaMathews2004,
+        ParFile::RnaAndronescu2007,
+        ParFile::RnaLangdon2018,
+        ParFile::RnaTurner1999,
+        ParFile::RnaTurner2004,
+        ParFile::ViennaDefault,
+    ];
+
     /// Return the embedded bytes for this parameter file, or `None` for [`ParFile::ViennaDefault`].
     pub fn bytes(self) -> Option<&'static [u8]> {
         match self {
@@ -82,18 +94,36 @@ impl ParFile {
             ParFile::ViennaDefault => None,
         }
     }
+
+    /// Return the kebab-case name used on the command line, such as `dna-mathews2004`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ParFile::DnaMathews1999 => "dna-mathews1999",
+            ParFile::DnaMathews2004 => "dna-mathews2004",
+            ParFile::RnaAndronescu2007 => "rna-andronescu2007",
+            ParFile::RnaLangdon2018 => "rna-langdon2018",
+            ParFile::RnaTurner1999 => "rna-turner1999",
+            ParFile::RnaTurner2004 => "rna-turner2004",
+            ParFile::ViennaDefault => "vienna-default",
+        }
+    }
 }
 
 impl std::fmt::Display for ParFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Delegate to the clap-generated possible-value name for consistency.
-        write!(
-            f,
-            "{}",
-            <Self as clap::ValueEnum>::to_possible_value(self)
-                .map(|v| v.get_name().to_string())
-                .unwrap_or_else(|| format!("{:?}", self))
-        )
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for ParFile {
+    type Err = Error;
+
+    /// Parse a kebab-case name as returned by [`ParFile::name`].
+    fn from_str(s: &str) -> Result<Self> {
+        ParFile::ALL
+            .into_iter()
+            .find(|p| p.name() == s)
+            .ok_or_else(|| Error::InvalidConfig(format!("unknown ViennaRNA parameter file: {s}")))
     }
 }
 
@@ -435,6 +465,24 @@ mod tests {
         assert_eq!(ParFile::DnaMathews1999.to_string(), "dna-mathews1999");
         assert_eq!(ParFile::DnaMathews2004.to_string(), "dna-mathews2004");
         assert_eq!(ParFile::ViennaDefault.to_string(), "vienna-default");
+    }
+
+    #[test]
+    fn test_par_file_from_str_round_trips() {
+        for par in ParFile::ALL {
+            assert_eq!(par.name().parse::<ParFile>().unwrap(), par);
+        }
+        assert!("not-a-par-file".parse::<ParFile>().is_err());
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn test_par_file_name_matches_clap_value() {
+        use clap::ValueEnum;
+        assert_eq!(ParFile::value_variants(), ParFile::ALL);
+        for par in ParFile::ALL {
+            assert_eq!(par.to_possible_value().unwrap().get_name(), par.name());
+        }
     }
 
     #[test]
