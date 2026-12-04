@@ -1,14 +1,13 @@
 //! Orchestration for the `chum score` subcommand.
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use log::*;
 use proglog::ProgLogBuilder;
-use rayon::prelude::*;
 
 use chumlib::{
-    Bait, BaitEvaluator, BaitMetric, EvaluatorConfig, Target, bait, intervals, rnafold,
-    write_group_metrics_tsv, write_metrics_tsv,
+    BaitEvaluator, BlastnAligner, Error, ParFile, RnaFold, Target, assign_targets, group_by_target,
+    intervals, write_group_metrics_tsv, write_metrics_tsv,
 };
 
 /// Top-level run arguments, built from the CLI.
@@ -43,7 +42,7 @@ pub struct ScoreRunArgs {
     /// RNAFold temperature.
     pub oligo_fold_temp: f64,
     /// Bundled ViennaRNA parameter file to use for oligo folding.
-    pub oligo_fold_par: rnafold::ParFile,
+    pub oligo_fold_par: ParFile,
     /// Parallel worker threads.
     pub threads: usize,
     /// Baits per batch.
@@ -52,7 +51,6 @@ pub struct ScoreRunArgs {
 
 /// Run `chum` end-to-end given the provided [`ScoreRunArgs`].
 pub fn run_score(args: ScoreRunArgs) -> Result<()> {
-    // Validate co-required arguments.
     if args.targets.is_some() != args.per_target.is_some() {
         bail!("`--targets` and `--per-target` must both be provided or both omitted");
     }
@@ -80,7 +78,7 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         bail!("Input file not found: {}", args.baits.display());
     }
 
-    let mut baits = intervals::parse_intervals(&args.baits)
+    let baits = intervals::parse_intervals(&args.baits)
         .with_context(|| format!("Failed to parse input: {}", args.baits.display()))?;
 
     info!(
@@ -89,29 +87,9 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         args.baits.display()
     );
 
-    // Load sequences from reference FASTA when provided.
-    if let Some(ref fasta_path) = args.reference {
-        bait::load_sequences_from_fasta(&mut baits, fasta_path)?;
-    } else if baits.iter().any(|b| b.sequence.is_none()) {
-        // Only warn when at least one bait lacks a sequence (i.e., input is BED/IL, not FASTA).
+    if args.reference.is_none() && baits.iter().any(|b| b.sequence.is_none()) {
         warn!("--ref not provided; sequence-dependent metrics will be skipped");
     }
-
-    let config = EvaluatorConfig {
-        reference: args.reference.clone(),
-        target_padding: args.target_padding,
-        blast_db: args.blast_db.clone(),
-        blast_db_path: args.blast_db_path.clone(),
-        blast_dust: args.blast_dust,
-        blast_threads: args.blast_threads,
-        mappability: args.mappability.clone(),
-        rep_base: args.rep_base.clone(),
-        oligo_fold: args.oligo_fold,
-        oligo_fold_temp: args.oligo_fold_temp,
-        oligo_fold_par: args.oligo_fold_par,
-        threads: args.threads,
-        batch_size: args.batch_size,
-    };
 
     if args.threads > 1 && args.blast_threads > 1 && args.blast_db.is_some() {
         warn!(
@@ -122,11 +100,13 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         );
     }
 
-    let evaluator = BaitEvaluator::new(config)?;
+    let evaluator = build_evaluator(&args)?;
 
-    // Fail fast if any located bait sits on a contig the mappability/RepBase indexes
-    // don't cover, rather than aborting mid-run on the first affected bait.
-    evaluator.validate_bait_contigs(&baits)?;
+    let targets: Vec<Target> = match &args.targets {
+        Some(path) => intervals::parse_targets(path)
+            .with_context(|| format!("Failed to parse targets: {}", path.display()))?,
+        None => vec![],
+    };
 
     let progress = ProgLogBuilder::new()
         .name("main")
@@ -135,112 +115,22 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         .unit(100)
         .build();
 
-    let chunks: Vec<&[Bait]> = baits.chunks(args.batch_size).collect();
-    let mut all_metrics: Vec<BaitMetric> = Vec::with_capacity(baits.len());
+    let mut metrics = evaluator.evaluate_all_with_progress(&baits, |n| {
+        progress.record_count(n as u64);
+    })?;
 
-    if args.threads <= 1 {
-        for chunk in &chunks {
-            let mut chunk_metrics: Vec<BaitMetric> = chunk
-                .iter()
-                .map(|b| evaluator.evaluate(b))
-                .collect::<chumlib::Result<_>>()?;
-
-            // BLAST is batched per-chunk for efficiency (one subprocess per chunk).
-            if let Some(ref runner) = evaluator.aligner {
-                bait::apply_blast_to_batch(&evaluator, runner.as_ref(), chunk, &mut chunk_metrics)?;
-            }
-
-            for _ in chunk.iter() {
-                progress.record();
-            }
-            all_metrics.extend(chunk_metrics);
-        }
-    } else {
-        let thread_pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(args.threads)
-            .build()?;
-        let results: Vec<chumlib::Result<Vec<BaitMetric>>> = thread_pool.install(|| {
-            chunks
-                .par_iter()
-                .map(|chunk| {
-                    let mut ms: Vec<BaitMetric> = chunk
-                        .iter()
-                        .map(|b| evaluator.evaluate(b))
-                        .collect::<chumlib::Result<_>>()?;
-                    if let Some(ref runner) = evaluator.aligner {
-                        bait::apply_blast_to_batch(&evaluator, runner.as_ref(), chunk, &mut ms)?;
-                    }
-                    Ok(ms)
-                })
-                .collect()
-        });
-        for result in results {
-            let chunk_metrics = result?;
-            for _ in &chunk_metrics {
-                progress.record();
-            }
-            all_metrics.extend(chunk_metrics);
-        }
-    }
-
-    // Parse targets once; used for both centering and group metric output.
-    let targets: Vec<Target> = if let Some(ref tpath) = args.targets {
-        intervals::parse_targets(tpath)
-            .with_context(|| format!("Failed to parse targets: {}", tpath.display()))?
-    } else {
-        vec![]
-    };
-
-    // Apply target-centering metrics.
-    // For unlocated FASTA baits, substitute the BLAST top-hit position so that
-    // target assignment and centering still work.
     if !targets.is_empty() {
-        let located_baits: Vec<Bait> = all_metrics
-            .iter()
-            .zip(baits.iter())
-            .map(|(metric, b)| {
-                if b.is_located() {
-                    b.clone()
-                } else {
-                    // Use the pre-computed proxy bait from apply_blast_to_batch when
-                    // available, falling back to bait_from_top_hit (parses interval string)
-                    // when BLAST was not run or produced no hits.
-                    metric
-                        .blast_proxy_bait
-                        .clone()
-                        .or_else(|| bait::bait_from_top_hit(metric))
-                        .unwrap_or_else(|| b.clone())
-                }
-            })
-            .collect();
-        bait::apply_target_centering(&mut all_metrics, &located_baits, &targets);
+        assign_targets(&mut metrics, &targets);
     }
 
-    // Write per-bait output.
     let output_writer: Box<dyn std::io::Write> = match &args.per_bait {
         Some(path) if path.to_str().unwrap_or("") != "-" => Box::new(std::fs::File::create(path)?),
         _ => Box::new(std::io::stdout()),
     };
-    write_metrics_tsv(output_writer, &all_metrics)?;
-
-    // For unlocated baits, replace the synthetic `unknown:...` interval with the
-    // BLAST top-hit interval so group-metric overlap queries work correctly.
-    for metric in &mut all_metrics {
-        if metric.chrom == "unknown"
-            && let Some(proxy) = metric
-                .blast_proxy_bait
-                .clone()
-                .or_else(|| bait::bait_from_top_hit(metric))
-        {
-            metric.interval = format!("{}:{}-{}", proxy.chrom, proxy.start + 1, proxy.end);
-            metric.chrom = proxy.chrom;
-            metric.start = proxy.start;
-            metric.end = proxy.end;
-        }
-    }
+    write_metrics_tsv(output_writer, &metrics)?;
 
     if let Some(gpath) = &args.per_target {
-        let group_metrics = bait::build_group_metrics(&all_metrics, &targets, args.target_padding);
+        let group_metrics = group_by_target(&metrics, &targets, args.target_padding);
         info!(
             "Writing {} target group metrics to {}",
             group_metrics.len(),
@@ -251,6 +141,44 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Build the evaluator from the CLI arguments, naming the flag behind a missing tool.
+fn build_evaluator(args: &ScoreRunArgs) -> Result<BaitEvaluator> {
+    let missing_tool = |flag: &'static str| {
+        move |e: Error| match e {
+            Error::ToolNotFound(tool) => {
+                anyhow!("`{tool}` is not on $PATH but {flag} was provided")
+            }
+            e => e.into(),
+        }
+    };
+
+    let mut builder = BaitEvaluator::builder()
+        .threads(args.threads)
+        .batch_size(args.batch_size);
+    if let Some(path) = &args.reference {
+        builder = builder.reference(path);
+    }
+    if let Some(db) = &args.blast_db {
+        let aligner = BlastnAligner::new(db, args.blast_db_path.clone())
+            .map_err(missing_tool("--blast-db"))?
+            .with_dust(args.blast_dust)
+            .with_threads(args.blast_threads);
+        builder = builder.aligner(aligner);
+    }
+    if let Some(path) = &args.mappability {
+        builder = builder.mappability(path);
+    }
+    if let Some(path) = &args.rep_base {
+        builder = builder.repbase(path);
+    }
+    if args.oligo_fold {
+        let folder = RnaFold::spawn(args.oligo_fold_temp, args.oligo_fold_par)
+            .map_err(missing_tool("--oligo-fold"))?;
+        builder = builder.folder(folder);
+    }
+    Ok(builder.build()?)
 }
 
 #[cfg(test)]
@@ -277,7 +205,7 @@ mod tests {
             rep_base: None,
             oligo_fold: false,
             oligo_fold_temp: 65.0,
-            oligo_fold_par: rnafold::ParFile::DnaMathews2004,
+            oligo_fold_par: ParFile::DnaMathews2004,
             threads: 1,
             batch_size: 50,
         }
@@ -438,8 +366,7 @@ mod tests {
     #[test]
     fn test_run_score_fasta_without_coords_and_targets() {
         // FASTA bait with no coordinate header → chrom="unknown".
-        // Combined with targets, this exercises the "unlocated bait" proxy-bait
-        // branch (lines 223-227) and the "fix unknown chrom" loop (lines 244-253).
+        // Combined with targets, this exercises placing an unlocated bait for targets.
         let mut fasta_f = NamedTempFile::new().unwrap();
         writeln!(fasta_f, ">bait_no_coords\nACGTACGTACGT").unwrap();
         let mut targets_f = NamedTempFile::new().unwrap();
@@ -460,8 +387,7 @@ mod tests {
 
     #[test]
     fn test_run_score_parallel_blast_warning_executes() {
-        // With threads > 1, blast_threads > 1, and blast_db set, the warn! fires
-        // before BaitEvaluator::new fails (db nonexistent → error is fine).
+        // The concurrency warning fires before the missing database fails the run.
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, "chr1\t0\t100\tbait1").unwrap();
         let mut args = make_args(f.path().to_path_buf());
@@ -473,16 +399,21 @@ mod tests {
     }
 
     #[test]
-    fn test_run_score_oligo_fold_param_resolved_before_evaluator() {
-        // When oligo_fold=true the param resolution lines run even if RNAfold is absent.
+    fn test_run_score_oligo_fold_succeeds_or_names_flag() {
         let mut f = NamedTempFile::new().unwrap();
         writeln!(f, "chr1\t0\t100\tbait1").unwrap();
+        let out = NamedTempFile::new().unwrap();
         let mut args = make_args(f.path().to_path_buf());
         args.oligo_fold = true;
-        args.oligo_fold_par = rnafold::ParFile::DnaMathews2004;
-        // If RNAfold is not on PATH, run_score will fail at BaitEvaluator::new —
-        // but lines 108-116 (param resolution) still execute first.
-        let _ = run_score(args); // may succeed or fail depending on $PATH
+        args.per_bait = Some(out.path().to_path_buf());
+        match run_score(args) {
+            Ok(()) => assert!(which::which("RNAfold").is_ok()),
+            Err(e) => assert!(
+                e.to_string()
+                    .contains("`RNAfold` is not on $PATH but --oligo-fold was provided"),
+                "unexpected error: {e}"
+            ),
+        }
     }
 
     #[test]

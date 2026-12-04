@@ -1,9 +1,9 @@
 //! `chumlib` — hybrid selection bait evaluation library.
 #![warn(missing_docs)]
 
-pub mod bait;
 pub mod blast;
 mod error;
+pub mod evaluator;
 pub mod intervals;
 pub mod mappability;
 pub mod metrics;
@@ -11,11 +11,16 @@ pub mod repbase;
 pub mod rnafold;
 pub mod score;
 pub mod sequence;
+pub mod targets;
 
-pub use bait::{BaitEvaluator, EvaluatorConfig, write_group_metrics_tsv, write_metrics_tsv};
+pub use blast::{Aligner, BlastHitFormat6, BlastnAligner};
 pub use error::{Error, Result};
+pub use evaluator::{BaitEvaluator, BaitEvaluatorBuilder};
 pub use intervals::{Bait, Target};
-pub use metrics::{BaitGroupMetric, BaitMetric};
+pub use metrics::{BaitGroupMetric, BaitMetric, write_group_metrics_tsv, write_metrics_tsv};
+pub use rnafold::{FoldResult, Folder, ParFile, RnaFold};
+pub use score::{DefaultScorer, Scorer};
+pub use targets::{assign_targets, group_by_target};
 
 /// Return `true` when an executable named `program` is on `$PATH`.
 pub(crate) fn on_path(program: &str) -> bool {

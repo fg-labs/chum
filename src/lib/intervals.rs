@@ -23,6 +23,9 @@ use crate::error::{Error, Result, ResultExt};
 use bio::io::fasta;
 use noodles::sam;
 
+/// The chromosome name given to baits whose input carried no genomic coordinates.
+pub const UNLOCATED_CHROM: &str = "unknown";
+
 /// A genomic interval representing a single bait.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bait {
@@ -88,7 +91,7 @@ impl Bait {
     /// coordinates `unknown:0-<seq_len>` and cannot be used for tabix or
     /// target-centering queries.
     pub fn is_located(&self) -> bool {
-        self.chrom != "unknown"
+        self.chrom != UNLOCATED_CHROM
     }
 }
 
@@ -342,7 +345,7 @@ pub fn parse_fasta_baits_reader<R: BufRead>(reader: R) -> Result<Vec<Bait>> {
 
         let (chrom, start, end, name) = match coord {
             Some((chrom, start, end)) => (chrom, start, end, id.to_string()),
-            None => ("unknown".to_string(), 0u64, seq_len, id.to_string()),
+            None => (UNLOCATED_CHROM.to_string(), 0u64, seq_len, id.to_string()),
         };
 
         baits.push(Bait::with_sequence(chrom, start, end, name, seq));

@@ -56,6 +56,11 @@ impl RepBaseReader {
         })
     }
 
+    /// The path of the indexed file.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Return the set of reference (contig) names present in the tabix index.
     ///
     /// Used to validate bait contigs up front so a missing contig or naming mismatch
