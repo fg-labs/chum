@@ -10,7 +10,7 @@
 //! | Component            | Builder method                                     | Metrics                           |
 //! |----------------------|----------------------------------------------------|-----------------------------------|
 //! | Bait sequence        | (on the [`Bait`])                                  | GC content, masking, homopolymers |
-//! | Reference FASTA      | [`reference`](BaitEvaluatorBuilder::reference)     | sequences for baits without one   |
+//! | [`Reference`] FASTA  | [`reference`](BaitEvaluatorBuilder::reference)     | sequences for baits without one   |
 //! | Mappability bedGraph | [`mappability`](BaitEvaluatorBuilder::mappability) | per-base mappability summary      |
 //! | RepBase BED          | [`repbase`](BaitEvaluatorBuilder::repbase)         | overlapping repeat names          |
 //! | [`Aligner`]          | [`aligner`](BaitEvaluatorBuilder::aligner)         | BLAST hit counts and off-targets  |
@@ -70,10 +70,10 @@
 //! With every component configured from files and the default subprocess backends:
 //!
 //! ```no_run
-//! use chumlib::{BaitEvaluator, BlastnAligner, ParFile, RnaFold};
+//! use chumlib::{BaitEvaluator, BlastnAligner, ParFile, Reference, RnaFold};
 //!
 //! let evaluator = BaitEvaluator::builder()
-//!     .reference("hs38.fa")
+//!     .reference(Reference::open("hs38.fa")?)
 //!     .mappability("k36.umap.bedgraph.gz")
 //!     .repbase("hs38_rmsk.bed.gz")
 //!     .aligner(BlastnAligner::new("hs38", Some("/data/blast".into()))?.with_threads(2))
@@ -95,6 +95,7 @@ pub mod evaluator;
 pub mod intervals;
 mod mappability;
 pub mod metrics;
+pub mod reference;
 mod repbase;
 pub mod rnafold;
 pub mod score;
@@ -106,9 +107,13 @@ pub use error::{Error, Result};
 pub use evaluator::{BaitEvaluator, BaitEvaluatorBuilder};
 pub use intervals::{Bait, Target};
 pub use metrics::{BaitGroupMetric, BaitMetric, write_group_metrics_tsv, write_metrics_tsv};
+pub use reference::Reference;
 pub use rnafold::{FoldResult, Folder, ParFile, RnaFold};
 pub use score::{DefaultScorer, Scorer};
 pub use targets::{assign_targets, group_by_target};
+
+/// Log target of library warnings, kept stable so `RUST_LOG` filters keep working.
+pub(crate) const LOG_TARGET: &str = "chumlib::bait";
 
 /// Return `true` when an executable named `program` is on `$PATH`.
 pub(crate) fn on_path(program: &str) -> bool {

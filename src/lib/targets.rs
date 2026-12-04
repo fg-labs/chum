@@ -83,6 +83,7 @@ pub fn group_by_target(
 
             if overlapping_refs.is_empty() {
                 warn!(
+                    target: crate::LOG_TARGET,
                     "Target {} (padding = {}bp) has no overlapping baits.",
                     target.name, padding
                 );
@@ -101,11 +102,12 @@ pub fn group_by_target(
         .collect();
 
     if seen_baits.is_empty() {
-        warn!("No baits overlapped with any targets.");
+        warn!(target: crate::LOG_TARGET, "No baits overlapped with any targets.");
     }
     for (i, m) in metrics.iter().enumerate() {
         if !seen_baits.contains(&i) {
             warn!(
+                target: crate::LOG_TARGET,
                 "Bait with name '{}' was not assigned to any target.",
                 m.bait_name
             );

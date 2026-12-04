@@ -2,11 +2,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
-use bio::io::fasta::IndexedReader;
 use log::warn;
 use rayon::prelude::*;
 
@@ -15,6 +12,7 @@ use crate::error::{Error, Result, ResultExt};
 use crate::intervals::Bait;
 use crate::mappability::MappabilityReader;
 use crate::metrics::{self, BaitMetric};
+use crate::reference::Reference;
 use crate::repbase::RepBaseReader;
 use crate::rnafold::Folder;
 use crate::score::{DefaultScorer, Scorer};
@@ -28,7 +26,7 @@ pub const DEFAULT_BATCH_SIZE: usize = 50;
 /// Every component is optional. Without any, the evaluator still reports
 /// positional fields and, for baits with a sequence, sequence composition.
 pub struct BaitEvaluatorBuilder {
-    reference: Option<PathBuf>,
+    reference: Option<Reference>,
     mappability: Option<PathBuf>,
     repbase: Option<PathBuf>,
     aligner: Option<Box<dyn Aligner>>,
@@ -56,7 +54,7 @@ impl Default for BaitEvaluatorBuilder {
 impl std::fmt::Debug for BaitEvaluatorBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BaitEvaluatorBuilder")
-            .field("reference", &self.reference)
+            .field("reference", &self.reference.as_ref().map(|r| r.path()))
             .field("mappability", &self.mappability)
             .field("repbase", &self.repbase)
             .field("aligner", &self.aligner.is_some())
@@ -68,11 +66,12 @@ impl std::fmt::Debug for BaitEvaluatorBuilder {
 }
 
 impl BaitEvaluatorBuilder {
-    /// Fetch sequences for baits that lack one from this indexed FASTA (`.fai` required).
+    /// Fetch sequences for baits that lack one from `reference`.
     ///
-    /// Minus-strand baits receive the reverse complement of the reference.
-    pub fn reference(mut self, path: impl Into<PathBuf>) -> Self {
-        self.reference = Some(path.into());
+    /// Minus-strand baits receive the reverse complement of the reference. Baits
+    /// whose region cannot be read are evaluated without a sequence, with a warning.
+    pub fn reference(mut self, reference: Reference) -> Self {
+        self.reference = Some(reference);
         self
     }
 
@@ -126,8 +125,6 @@ impl BaitEvaluatorBuilder {
             ));
         }
 
-        let reference = self.reference.map(Reference::open).transpose()?;
-
         let mappability = match &self.mappability {
             Some(path) => Some(
                 MappabilityReader::new(path)
@@ -158,7 +155,7 @@ impl BaitEvaluatorBuilder {
         };
 
         Ok(BaitEvaluator {
-            reference,
+            reference: self.reference,
             mappability,
             repbase,
             aligner: self.aligner,
@@ -167,73 +164,6 @@ impl BaitEvaluatorBuilder {
             batch_size: self.batch_size,
             pool,
         })
-    }
-}
-
-struct Reference {
-    path: PathBuf,
-    reader: Mutex<IndexedReader<File>>,
-}
-
-impl Reference {
-    fn open(path: PathBuf) -> Result<Self> {
-        if !path.exists() {
-            return Err(Error::FileNotFound {
-                kind: "Reference",
-                path,
-            });
-        }
-        let fai = {
-            let mut p = path.as_os_str().to_owned();
-            p.push(".fai");
-            PathBuf::from(p)
-        };
-        if !fai.exists() {
-            return Err(Error::IndexNotFound {
-                kind: "FASTA",
-                hint: format!("samtools faidx {}", path.display()),
-                path: fai,
-            });
-        }
-        let reader = IndexedReader::from_file(&path).map_err(|e| {
-            Error::Parse(format!(
-                "Cannot open indexed FASTA: {}: {e:#}",
-                path.display()
-            ))
-        })?;
-        Ok(Reference {
-            path,
-            reader: Mutex::new(reader),
-        })
-    }
-
-    /// Fetch the bait's sequence, reverse complemented on the minus strand, or `None` with a warning.
-    fn fetch(&self, bait: &Bait) -> Result<Option<String>> {
-        let mut reader = self
-            .reader
-            .lock()
-            .map_err(|_| Error::InvalidConfig("reference reader lock is poisoned".to_string()))?;
-        if let Err(e) = reader.fetch(&bait.chrom, bait.start, bait.end) {
-            warn!("Cannot fetch FASTA region for bait '{}': {e}", bait.name);
-            return Ok(None);
-        }
-        let mut seq_bytes = Vec::new();
-        if let Err(e) = reader.read(&mut seq_bytes) {
-            warn!("Cannot read FASTA sequence for bait '{}': {e}", bait.name);
-            return Ok(None);
-        }
-        let seq = String::from_utf8_lossy(&seq_bytes).into_owned();
-        if bait.strand == Some('-') {
-            let rc = sequence::reverse_complement(&seq).context_with(|| {
-                format!(
-                    "Cannot reverse-complement sequence for bait '{}'",
-                    bait.name
-                )
-            })?;
-            Ok(Some(rc))
-        } else {
-            Ok(Some(seq))
-        }
     }
 }
 
@@ -266,7 +196,7 @@ pub struct BaitEvaluator {
 impl std::fmt::Debug for BaitEvaluator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BaitEvaluator")
-            .field("reference", &self.reference.as_ref().map(|r| &r.path))
+            .field("reference", &self.reference.as_ref().map(|r| r.path()))
             .field("mappability", &self.mappability.as_ref().map(|m| m.path()))
             .field("repbase", &self.repbase.as_ref().map(|r| r.path()))
             .field("aligner", &self.aligner.is_some())
@@ -398,7 +328,11 @@ impl BaitEvaluator {
         }
         let mut owned = baits.to_vec();
         for bait in owned.iter_mut().filter(|b| b.sequence.is_none()) {
-            bait.sequence = reference.fetch(bait)?;
+            match reference.fetch(bait) {
+                Ok(seq) => bait.sequence = Some(seq),
+                Err(Error::Io { .. }) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(Cow::Owned(owned))
     }
@@ -432,6 +366,7 @@ impl BaitEvaluator {
             metric.sequence = Some(seq.to_ascii_uppercase());
         } else if self.reference.is_some() {
             warn!(
+                target: crate::LOG_TARGET,
                 "Bait '{}' has no sequence loaded; sequence metrics skipped",
                 bait.name
             );
@@ -506,12 +441,24 @@ impl BaitEvaluator {
             if !bait.is_located()
                 && let Some(proxy) = metric.top_hit_bait()
             {
-                self.apply_positional(metric, &proxy).context_with(|| {
-                    format!(
-                        "Positional lookup failed for alignment top-hit contig '{}'",
-                        proxy.chrom
-                    )
-                })?;
+                if let Some(rb) = &self.repbase {
+                    let features = rb.overlapping_features(&proxy).context_with(|| {
+                        format!(
+                            "RepBase lookup failed for BLAST top-hit contig '{}'",
+                            proxy.chrom
+                        )
+                    })?;
+                    metrics::apply_repbase(metric, features);
+                }
+                if let Some(mi) = &self.mappability {
+                    let scores = mi.scores_for_bait(&proxy).context_with(|| {
+                        format!(
+                            "mappability lookup failed for BLAST top-hit contig '{}'",
+                            proxy.chrom
+                        )
+                    })?;
+                    metrics::apply_mappability(metric, &scores);
+                }
                 metric.blast_proxy_bait = Some(proxy);
             }
         }
@@ -534,8 +481,8 @@ mod tests {
             .join(name)
     }
 
-    fn reference_fixture() -> PathBuf {
-        data("blast/hs38DH-chr3:129530791-129531030.fa")
+    fn reference_fixture() -> Reference {
+        Reference::open(data("blast/hs38DH-chr3:129530791-129531030.fa")).unwrap()
     }
 
     fn blast_fixture() -> BlastnAligner {
@@ -629,27 +576,6 @@ mod tests {
     fn test_builder_rejects_zero_batch_size() {
         let err = BaitEvaluator::builder().batch_size(0).build().unwrap_err();
         assert!(matches!(err, Error::InvalidConfig(_)));
-    }
-
-    #[test]
-    fn test_builder_rejects_missing_reference() {
-        let err = BaitEvaluator::builder()
-            .reference("/nonexistent/ref.fa")
-            .build()
-            .unwrap_err();
-        assert!(matches!(err, Error::FileNotFound { .. }));
-    }
-
-    #[test]
-    fn test_builder_rejects_reference_without_fai() {
-        let mut f = tempfile::NamedTempFile::new().unwrap();
-        std::io::Write::write_all(&mut f, b">chr1\nACGT\n").unwrap();
-        let err = BaitEvaluator::builder()
-            .reference(f.path())
-            .build()
-            .unwrap_err();
-        assert!(matches!(err, Error::IndexNotFound { kind: "FASTA", .. }));
-        assert!(err.to_string().contains("FASTA index not found"));
     }
 
     #[test]

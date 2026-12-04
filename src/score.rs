@@ -6,9 +6,12 @@ use log::*;
 use proglog::ProgLogBuilder;
 
 use chumlib::{
-    BaitEvaluator, BlastnAligner, Error, ParFile, RnaFold, Target, assign_targets, group_by_target,
-    intervals, write_group_metrics_tsv, write_metrics_tsv,
+    BaitEvaluator, BlastnAligner, Error, ParFile, Reference, RnaFold, Target, assign_targets,
+    group_by_target, intervals, write_group_metrics_tsv, write_metrics_tsv,
 };
+
+/// Log target of run messages, kept stable so `RUST_LOG` filters keep working.
+const LOG_TARGET: &str = "chumlib";
 
 /// Top-level run arguments, built from the CLI.
 #[derive(Debug)]
@@ -78,21 +81,36 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         bail!("Input file not found: {}", args.baits.display());
     }
 
-    let baits = intervals::parse_intervals(&args.baits)
+    let mut baits = intervals::parse_intervals(&args.baits)
         .with_context(|| format!("Failed to parse input: {}", args.baits.display()))?;
 
     info!(
+        target: LOG_TARGET,
         "Read {} bait intervals from {}",
         baits.len(),
         args.baits.display()
     );
 
-    if args.reference.is_none() && baits.iter().any(|b| b.sequence.is_none()) {
-        warn!("--ref not provided; sequence-dependent metrics will be skipped");
-    }
+    let reference = match &args.reference {
+        Some(path) => {
+            let reference = Reference::open(path)?;
+            reference.fill_sequences(&mut baits)?;
+            Some(reference)
+        }
+        None => {
+            if baits.iter().any(|b| b.sequence.is_none()) {
+                warn!(
+                    target: LOG_TARGET,
+                    "--ref not provided; sequence-dependent metrics will be skipped"
+                );
+            }
+            None
+        }
+    };
 
     if args.threads > 1 && args.blast_threads > 1 && args.blast_db.is_some() {
         warn!(
+            target: LOG_TARGET,
             "BLAST concurrency: {} worker thread(s) × {} blastn thread(s) = up to {} total BLAST threads",
             args.threads,
             args.blast_threads,
@@ -100,13 +118,7 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         );
     }
 
-    let evaluator = build_evaluator(&args)?;
-
-    let targets: Vec<Target> = match &args.targets {
-        Some(path) => intervals::parse_targets(path)
-            .with_context(|| format!("Failed to parse targets: {}", path.display()))?,
-        None => vec![],
-    };
+    let evaluator = build_evaluator(&args, reference)?;
 
     let progress = ProgLogBuilder::new()
         .name("main")
@@ -116,8 +128,16 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         .build();
 
     let mut metrics = evaluator.evaluate_all_with_progress(&baits, |n| {
-        progress.record_count(n as u64);
+        for _ in 0..n {
+            progress.record();
+        }
     })?;
+
+    let targets: Vec<Target> = match &args.targets {
+        Some(path) => intervals::parse_targets(path)
+            .with_context(|| format!("Failed to parse targets: {}", path.display()))?,
+        None => vec![],
+    };
 
     if !targets.is_empty() {
         assign_targets(&mut metrics, &targets);
@@ -132,6 +152,7 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
     if let Some(gpath) = &args.per_target {
         let group_metrics = group_by_target(&metrics, &targets, args.target_padding);
         info!(
+            target: LOG_TARGET,
             "Writing {} target group metrics to {}",
             group_metrics.len(),
             gpath.display()
@@ -144,12 +165,10 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
 }
 
 /// Build the evaluator from the CLI arguments, naming the flag behind a missing tool.
-fn build_evaluator(args: &ScoreRunArgs) -> Result<BaitEvaluator> {
-    let missing_tool = |flag: &'static str| {
+fn build_evaluator(args: &ScoreRunArgs, reference: Option<Reference>) -> Result<BaitEvaluator> {
+    let missing_tool = |reason: &'static str| {
         move |e: Error| match e {
-            Error::ToolNotFound(tool) => {
-                anyhow!("`{tool}` is not on $PATH but {flag} was provided")
-            }
+            Error::ToolNotFound(tool) => anyhow!("`{tool}` is not on $PATH but {reason}"),
             e => e.into(),
         }
     };
@@ -157,12 +176,12 @@ fn build_evaluator(args: &ScoreRunArgs) -> Result<BaitEvaluator> {
     let mut builder = BaitEvaluator::builder()
         .threads(args.threads)
         .batch_size(args.batch_size);
-    if let Some(path) = &args.reference {
-        builder = builder.reference(path);
+    if let Some(reference) = reference {
+        builder = builder.reference(reference);
     }
     if let Some(db) = &args.blast_db {
         let aligner = BlastnAligner::new(db, args.blast_db_path.clone())
-            .map_err(missing_tool("--blast-db"))?
+            .map_err(missing_tool("--blast-db was provided"))?
             .with_dust(args.blast_dust)
             .with_threads(args.blast_threads);
         builder = builder.aligner(aligner);
@@ -175,7 +194,7 @@ fn build_evaluator(args: &ScoreRunArgs) -> Result<BaitEvaluator> {
     }
     if args.oligo_fold {
         let folder = RnaFold::spawn(args.oligo_fold_temp, args.oligo_fold_par)
-            .map_err(missing_tool("--oligo-fold"))?;
+            .map_err(missing_tool("--oligo-fold was requested"))?;
         builder = builder.folder(folder);
     }
     Ok(builder.build()?)
@@ -410,7 +429,7 @@ mod tests {
             Ok(()) => assert!(which::which("RNAfold").is_ok()),
             Err(e) => assert!(
                 e.to_string()
-                    .contains("`RNAfold` is not on $PATH but --oligo-fold was provided"),
+                    .contains("`RNAfold` is not on $PATH but --oligo-fold was requested"),
                 "unexpected error: {e}"
             ),
         }
