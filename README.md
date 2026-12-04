@@ -16,6 +16,12 @@ Install with mamba, conda, or run directly with pixi:
 pixi exec -c conda-forge -c bioconda chum --help
 ```
 
+Or install the `chum` binary from [crates.io](https://crates.io/crates/fg-chum) with Cargo:
+
+```bash
+cargo install fg-chum
+```
+
 ## Introduction
 
 Hybrid selection (also known as capture sequencing) relies on short oligonucleotide baits to enrich target regions from a sequencing library.
