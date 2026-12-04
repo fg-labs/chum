@@ -3,6 +3,7 @@
 
 pub mod bait;
 pub mod blast;
+mod error;
 pub mod intervals;
 pub mod mappability;
 pub mod metrics;
@@ -12,6 +13,7 @@ pub mod score;
 pub mod sequence;
 
 pub use bait::{BaitEvaluator, EvaluatorConfig, write_group_metrics_tsv, write_metrics_tsv};
+pub use error::{Error, Result};
 pub use intervals::{Bait, Target};
 pub use metrics::{BaitGroupMetric, BaitMetric};
 

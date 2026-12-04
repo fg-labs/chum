@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Error, Result, ResultExt};
 use log::*;
 use rust_lapper::{Interval, Lapper};
 
@@ -114,24 +114,19 @@ impl BaitEvaluator {
         // Validate that blastn is available when a database is requested.
         if let Some(ref db) = config.blast_db {
             if which::which("blastn").is_err() {
-                bail!("`blastn` is not on $PATH but --blast-db was provided");
+                return Err(Error::ToolNotFound("blastn".to_string()));
             }
             if !blast::database_exists(db, config.blast_db_path.as_deref()) {
-                bail!(
-                    "BLAST database `{}` does not exist{}",
-                    db,
-                    config
-                        .blast_db_path
-                        .as_ref()
-                        .map(|p| format!(", or in the path at `{}`", p.display()))
-                        .unwrap_or_default()
-                );
+                return Err(Error::BlastDatabaseNotFound {
+                    db: db.clone(),
+                    path: config.blast_db_path.clone(),
+                });
             }
         }
 
         // Validate that RNAfold is available when requested.
         if config.oligo_fold && which::which("RNAfold").is_err() {
-            bail!("`RNAfold` is not on $PATH but --oligo-fold was requested");
+            return Err(Error::ToolNotFound("RNAfold".to_string()));
         }
 
         let blast = config.blast_db.as_ref().map(|db| {
@@ -146,7 +141,7 @@ impl BaitEvaluator {
         let mappability = match &config.mappability {
             Some(path) => Some(
                 mappability::MappabilityReader::new(path)
-                    .with_context(|| format!("Cannot load mappability: {}", path.display()))?,
+                    .context_with(|| format!("Cannot load mappability: {}", path.display()))?,
             ),
             None => None,
         };
@@ -154,7 +149,7 @@ impl BaitEvaluator {
         let repbase = match &config.rep_base {
             Some(path) => Some(
                 repbase::RepBaseReader::new(path)
-                    .with_context(|| format!("Cannot load RepBase: {}", path.display()))?,
+                    .context_with(|| format!("Cannot load RepBase: {}", path.display()))?,
             ),
             None => None,
         };
@@ -269,34 +264,22 @@ impl BaitEvaluator {
         if let Some(mi) = &self.mappability {
             let missing = missing_in(&mi.reference_names()?);
             if !missing.is_empty() {
-                bail!(
-                    "bait contig(s) not present in the mappability index{}: {}. \
-                     Check that contig names match the index (e.g. `chr1` vs `1`) and that \
-                     the index covers every bait contig.",
-                    self.config
-                        .mappability
-                        .as_ref()
-                        .map(|p| format!(" ({})", p.display()))
-                        .unwrap_or_default(),
-                    missing.join(", "),
-                );
+                return Err(Error::MissingContigs {
+                    index: "mappability",
+                    path: self.config.mappability.clone().unwrap_or_default(),
+                    contigs: missing,
+                });
             }
         }
 
         if let Some(rb) = &self.repbase {
             let missing = missing_in(&rb.reference_names()?);
             if !missing.is_empty() {
-                bail!(
-                    "bait contig(s) not present in the RepBase index{}: {}. \
-                     Check that contig names match the index (e.g. `chr1` vs `1`) and that \
-                     the index covers every bait contig.",
-                    self.config
-                        .rep_base
-                        .as_ref()
-                        .map(|p| format!(" ({})", p.display()))
-                        .unwrap_or_default(),
-                    missing.join(", "),
-                );
+                return Err(Error::MissingContigs {
+                    index: "RepBase",
+                    path: self.config.rep_base.clone().unwrap_or_default(),
+                    contigs: missing,
+                });
             }
         }
 
@@ -340,7 +323,7 @@ pub fn apply_blast_to_batch(
             // Consistent with the located-bait path and up-front validation: a missing
             // contig is raised, not silently swallowed.
             if let Some(ref rb) = evaluator.repbase {
-                let features = rb.overlapping_features(&proxy).with_context(|| {
+                let features = rb.overlapping_features(&proxy).context_with(|| {
                     format!(
                         "RepBase lookup failed for BLAST top-hit contig '{}'",
                         proxy.chrom
@@ -349,7 +332,7 @@ pub fn apply_blast_to_batch(
                 metrics::apply_repbase(metric, features);
             }
             if let Some(ref mi) = evaluator.mappability {
-                let scores = mi.scores_for_bait(&proxy).with_context(|| {
+                let scores = mi.scores_for_bait(&proxy).context_with(|| {
                     format!(
                         "mappability lookup failed for BLAST top-hit contig '{}'",
                         proxy.chrom
@@ -396,15 +379,19 @@ pub fn load_sequences_from_fasta(baits: &mut [Bait], fasta_path: &std::path::Pat
         PathBuf::from(p)
     };
     if !fai_path.exists() {
-        bail!(
-            "FASTA index not found: {}; run `samtools faidx {}` to create it",
-            fai_path.display(),
-            fasta_path.display()
-        );
+        return Err(Error::IndexNotFound {
+            kind: "FASTA",
+            hint: format!("samtools faidx {}", fasta_path.display()),
+            path: fai_path,
+        });
     }
 
-    let mut reader = IndexedReader::from_file(&fasta_path)
-        .with_context(|| format!("Cannot open indexed FASTA: {}", fasta_path.display()))?;
+    let mut reader = IndexedReader::from_file(&fasta_path).map_err(|e| {
+        Error::Parse(format!(
+            "Cannot open indexed FASTA: {}: {e:#}",
+            fasta_path.display()
+        ))
+    })?;
 
     for bait in baits.iter_mut() {
         if bait.sequence.is_some() {
@@ -421,7 +408,7 @@ pub fn load_sequences_from_fasta(baits: &mut [Bait], fasta_path: &std::path::Pat
                 // Probes on the minus strand hybridize to the forward strand;
                 // the probe sequence itself is the reverse complement.
                 bait.sequence = Some(if bait.strand == Some('-') {
-                    sequence::reverse_complement(&seq).with_context(|| {
+                    sequence::reverse_complement(&seq).context_with(|| {
                         format!(
                             "Cannot reverse-complement sequence for bait '{}'",
                             bait.name

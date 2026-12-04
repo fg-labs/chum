@@ -155,7 +155,7 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
             let mut chunk_metrics: Vec<BaitMetric> = chunk
                 .iter()
                 .map(|b| evaluator.evaluate(b))
-                .collect::<Result<_>>()?;
+                .collect::<chumlib::Result<_>>()?;
 
             // BLAST is batched per-chunk for efficiency (one subprocess per chunk).
             if let Some(ref runner) = evaluator.blast {
@@ -171,14 +171,14 @@ pub fn run_score(args: ScoreRunArgs) -> Result<()> {
         let thread_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(args.threads)
             .build()?;
-        let results: Vec<Result<Vec<BaitMetric>>> = thread_pool.install(|| {
+        let results: Vec<chumlib::Result<Vec<BaitMetric>>> = thread_pool.install(|| {
             chunks
                 .par_iter()
                 .map(|chunk| {
                     let mut ms: Vec<BaitMetric> = chunk
                         .iter()
                         .map(|b| evaluator.evaluate(b))
-                        .collect::<Result<_>>()?;
+                        .collect::<chumlib::Result<_>>()?;
                     if let Some(ref runner) = evaluator.blast {
                         bait::apply_blast_to_batch(&evaluator, runner, chunk, &mut ms)?;
                     }

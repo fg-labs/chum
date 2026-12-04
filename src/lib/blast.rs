@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Error, Result, ResultExt};
 use serde::Deserialize;
 
 use crate::intervals::Bait;
@@ -88,7 +88,7 @@ impl BlastRunner {
             if let Some(seq) = &bait.sequence {
                 writeln!(query, ">{i}\n{seq}")?;
             } else {
-                bail!("Bait '{}' has no sequence! Set one.", bait.name);
+                return Err(Error::MissingSequence(bait.name.clone()));
             }
         }
 
@@ -116,7 +116,7 @@ impl BlastRunner {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| "Failed to execute `blastn`; ensure it is on $PATH")?;
+            .context_with(|| "Failed to execute `blastn`; ensure it is on $PATH")?;
 
         // Write FASTA to stdin in a background thread to avoid deadlock when
         // blastn's stdout pipe buffer fills before we finish writing the query.
@@ -125,7 +125,7 @@ impl BlastRunner {
 
         let output = child
             .wait_with_output()
-            .with_context(|| "Failed to wait for `blastn`")?;
+            .context_with(|| "Failed to wait for `blastn`")?;
         // Capture the writer result but do not propagate it yet: if blastn exited early
         // (e.g. the database was not found) it closes stdin, so the writer sees a benign
         // BrokenPipe. The real cause is the non-zero exit status, so report that first
@@ -135,18 +135,17 @@ impl BlastRunner {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr = stderr.trim();
-            if stderr.is_empty() {
-                bail!("blastn exited with non-zero status: {}", output.status);
+            return Err(Error::Subprocess(if stderr.is_empty() {
+                format!("blastn exited with non-zero status: {}", output.status)
             } else {
-                bail!(
+                format!(
                     "blastn exited with non-zero status: {}\n{}",
-                    output.status,
-                    stderr
-                );
-            }
+                    output.status, stderr
+                )
+            }));
         }
 
-        write_result.with_context(|| "Failed to write query to blastn stdin")?;
+        write_result.context_with(|| "Failed to write query to blastn stdin")?;
 
         // Parse format-6 output from stdout bytes.
         let mut hits_by_index: std::collections::HashMap<usize, Vec<BlastHitFormat6>> =
@@ -160,7 +159,7 @@ impl BlastRunner {
             let idx: usize = hit
                 .qseqid
                 .parse()
-                .with_context(|| format!("Malformed query id: {}", hit.qseqid))?;
+                .map_err(|_| Error::Parse(format!("Malformed query id: {}", hit.qseqid)))?;
             hits_by_index.entry(idx).or_default().push(hit);
         }
 

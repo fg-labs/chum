@@ -13,7 +13,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Error, Result, ResultExt};
 use tempfile::NamedTempFile;
 
 /// The vendored DNA Mathews 1999 parameter file, embedded at compile time.
@@ -127,9 +127,9 @@ impl RnaFoldProcess {
         let param_file: Option<NamedTempFile> = match param_content {
             Some(bytes) => {
                 let mut f = NamedTempFile::new()
-                    .with_context(|| "Cannot create temp file for RNAfold param")?;
+                    .context_with(|| "Cannot create temp file for RNAfold param")?;
                 f.write_all(bytes)
-                    .with_context(|| "Cannot write RNAfold param file")?;
+                    .context_with(|| "Cannot write RNAfold param file")?;
                 cmd.arg("--paramFile").arg(f.path());
                 Some(f)
             }
@@ -141,13 +141,16 @@ impl RnaFoldProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| "Failed to spawn `RNAfold`; ensure it is on $PATH")?;
+            .context_with(|| "Failed to spawn `RNAfold`; ensure it is on $PATH")?;
 
-        let stdin = child.stdin.take().context("Could not take RNAfold stdin")?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Subprocess("Could not take RNAfold stdin".to_string()))?;
         let stdout = child
             .stdout
             .take()
-            .context("Could not take RNAfold stdout")?;
+            .ok_or_else(|| Error::Subprocess("Could not take RNAfold stdout".to_string()))?;
 
         Ok(RnaFoldProcess {
             child,
@@ -168,18 +171,33 @@ impl RnaFoldProcess {
         let stdin = self
             .stdin
             .as_mut()
-            .context("RNAfold stdin is already closed")?;
-        writeln!(stdin, "{}", sequence)?;
-        stdin.flush()?;
+            .ok_or_else(|| Error::Subprocess("RNAfold stdin is already closed".to_string()))?;
+        writeln!(stdin, "{}", sequence)
+            .and_then(|_| stdin.flush())
+            .context_with(|| "Cannot write sequence to RNAfold stdin")?;
 
         let mut echo_line = String::new();
-        if self.stdout.read_line(&mut echo_line)? == 0 {
-            bail!("RNAfold exited unexpectedly before echoing the sequence");
+        if self
+            .stdout
+            .read_line(&mut echo_line)
+            .context_with(|| "Cannot read RNAfold output")?
+            == 0
+        {
+            return Err(Error::Subprocess(
+                "RNAfold exited unexpectedly before echoing the sequence".to_string(),
+            ));
         }
 
         let mut result_line = String::new();
-        if self.stdout.read_line(&mut result_line)? == 0 {
-            bail!("RNAfold exited unexpectedly before writing the structure");
+        if self
+            .stdout
+            .read_line(&mut result_line)
+            .context_with(|| "Cannot read RNAfold output")?
+            == 0
+        {
+            return Err(Error::Subprocess(
+                "RNAfold exited unexpectedly before writing the structure".to_string(),
+            ));
         }
 
         parse_rnafold_line(&result_line)
@@ -216,12 +234,12 @@ pub fn parse_rnafold_line(line: &str) -> Result<FoldResult> {
     let line = line.trim();
     let last_space = line
         .rfind(" (")
-        .with_context(|| format!("Unexpected RNAfold line: {:?}", line))?;
+        .ok_or_else(|| Error::Parse(format!("Unexpected RNAfold line: {:?}", line)))?;
     let structure = line[..last_space].trim().to_string();
     let mfe_str = line[last_space + 2..].trim_end_matches(')').trim();
     let mfe: f64 = mfe_str
         .parse()
-        .with_context(|| format!("Cannot parse MFE from {:?}", line))?;
+        .map_err(|e| Error::Parse(format!("Cannot parse MFE from {:?}: {e}", line)))?;
     Ok(FoldResult {
         structure,
         min_free_energy: mfe,

@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use crate::error::{Error, Result, ResultExt};
 
 use crate::intervals::Bait;
 use noodles::core::Region;
@@ -34,7 +34,10 @@ impl MappabilityReader {
     /// Expects a `{path}.tbi` index file alongside the compressed file.
     pub fn new(path: &Path) -> Result<Self> {
         if !path.exists() {
-            bail!("Mappability file not found: {}", path.display());
+            return Err(Error::FileNotFound {
+                kind: "Mappability",
+                path: path.to_path_buf(),
+            });
         }
         // Build the sibling `.tbi` path from the raw OS bytes, not the lossy
         // `display()` string, so non-UTF-8 filenames resolve to the correct path.
@@ -44,11 +47,11 @@ impl MappabilityReader {
             PathBuf::from(p)
         };
         if !tbi.exists() {
-            bail!(
-                "Tabix index not found: {}; run `tabix -p bed {}` to create it",
-                tbi.display(),
-                path.display()
-            );
+            return Err(Error::IndexNotFound {
+                kind: "Tabix",
+                hint: format!("tabix -p bed {}", path.display()),
+                path: tbi,
+            });
         }
         Ok(MappabilityReader {
             path: path.to_path_buf(),
@@ -63,11 +66,13 @@ impl MappabilityReader {
     pub fn reference_names(&self) -> Result<HashSet<String>> {
         let reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)
-            .with_context(|| format!("Cannot open tabix file: {}", self.path.display()))?;
-        let header = reader
-            .index()
-            .header()
-            .with_context(|| format!("Tabix index has no header: {}", self.path.display()))?;
+            .context_with(|| format!("Cannot open tabix file: {}", self.path.display()))?;
+        let header = reader.index().header().ok_or_else(|| {
+            Error::Parse(format!(
+                "Tabix index has no header: {}",
+                self.path.display()
+            ))
+        })?;
         Ok(header
             .reference_sequence_names()
             .iter()
@@ -82,21 +87,21 @@ impl MappabilityReader {
         let region_str = format!("{}:{}-{}", bait.chrom, bait.start + 1, bait.end);
         let region: Region = region_str
             .parse()
-            .with_context(|| format!("Invalid region string: {region_str}"))?;
+            .map_err(|e| Error::Parse(format!("Invalid region string: {region_str}: {e}")))?;
 
         let mut reader = tabix::io::indexed_reader::Builder::default()
             .build_from_path(&self.path)
-            .with_context(|| format!("Cannot open tabix file: {}", self.path.display()))?;
+            .context_with(|| format!("Cannot open tabix file: {}", self.path.display()))?;
 
         let query = reader
             .query(&region)
-            .with_context(|| format!("Tabix query failed for {region_str}"))?;
+            .context_with(|| format!("Tabix query failed for {region_str}"))?;
 
         // Initialize all positions to 0.0 which represents no mappability.
         let bait_len = (bait.end - bait.start) as usize;
         let mut scores = vec![0.0_f64; bait_len];
         for result in query {
-            let record = result?;
+            let record = result.context_with(|| format!("Tabix read failed for {region_str}"))?;
             let line = record.as_ref();
             let fields: Vec<&str> = line.splitn(5, '\t').collect();
             if fields.len() < 4 {
@@ -104,14 +109,14 @@ impl MappabilityReader {
             }
             let rec_start: u64 = fields[1]
                 .parse()
-                .with_context(|| format!("Invalid bedGraph start: {}", fields[1]))?;
+                .map_err(|e| Error::Parse(format!("Invalid bedGraph start: {}: {e}", fields[1])))?;
             let rec_end: u64 = fields[2]
                 .parse()
-                .with_context(|| format!("Invalid bedGraph end: {}", fields[2]))?;
+                .map_err(|e| Error::Parse(format!("Invalid bedGraph end: {}: {e}", fields[2])))?;
             let value_str = fields[3].trim();
             let value: f64 = value_str
                 .parse()
-                .with_context(|| format!("Invalid bedGraph value: {}", fields[3]))?;
+                .map_err(|e| Error::Parse(format!("Invalid bedGraph value: {}: {e}", fields[3])))?;
 
             let overlap_start = rec_start.max(bait.start);
             let overlap_end = rec_end.min(bait.end);

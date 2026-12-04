@@ -290,6 +290,7 @@ dependencies = [
  "serde_with",
  "statrs",
  "tempfile",
+ "thiserror 2.0.18",
  "which",
 ]
 
