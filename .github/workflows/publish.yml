@@ -11,6 +11,7 @@ on:
 concurrency:
   group: release-plz-${{ github.ref }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   release-pr:
@@ -94,12 +95,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           VERSION: ${{ steps.check.outputs.version }}
+          PUBLISHED_HERE: ${{ steps.check.outputs.needed }}
         run: |
           set -euo pipefail
           if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${VERSION}" >/dev/null 2>&1; then
+            SHA="${GITHUB_SHA}"
+            if [ "$PUBLISHED_HERE" != "true" ]; then
+              # Tag the commit the crate was published from, as recorded in the crate itself.
+              SHA=$(curl -fsSL \
+                -H "User-Agent: fg-chum-ci (https://github.com/fg-labs/chum)" \
+                "https://crates.io/api/v1/crates/fg-chum/${VERSION}/download" \
+                | tar -xzO "fg-chum-${VERSION}/.cargo_vcs_info.json" | jq -er '.git.sha1')
+            fi
             gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f ref="refs/tags/${VERSION}" -f sha="${GITHUB_SHA}"
+              -f ref="refs/tags/${VERSION}" -f sha="${SHA}"
           fi
           if ! gh release view "$VERSION" >/dev/null 2>&1; then
-            gh release create "$VERSION" --title "$VERSION" --generate-notes --latest
+            gh release create "$VERSION" --verify-tag --title "$VERSION" --generate-notes
           fi
