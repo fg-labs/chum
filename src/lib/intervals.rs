@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn test_target_centering_large_target_bait_fully_covered() {
-        // Target larger than bait — bait sits anywhere inside it → always 1.0
+        // Target larger than bait: the bait sits anywhere inside it, so always 1.0
         let target = Target::new("chr1", 0, 600, "big");
 
         let bait_left = Bait::new("chr1", 0, 120, "left");

@@ -154,7 +154,7 @@ pub fn bait_score(metric: &BaitMetric) -> Option<f64> {
     // (located BED/Interval List input whose chrom is e.g. chrM).
     let bait_on_mito = is_mito_chrom(&metric.chrom);
 
-    // No penalty when the bait's assigned target(s) are on mito — covers FASTA
+    // No penalty when the bait's assigned target(s) are on mito; covers FASTA
     // baits that lack embedded coordinates but overlap a known mito target.
     let target_on_mito = metric
         .target_interval
@@ -242,14 +242,14 @@ pub fn mfe_score(mfe: f64) -> f64 {
 /// The two factors are multiplied, so a bait with 74,000 hits and a 92 %
 /// second hit scores 0.0 × 0.31 = 0.0.
 pub fn blast_specificity_score(hits: u32, second_hit_pct: Option<f64>) -> f64 {
-    // 0 hits: BLAST found no alignments at all — the bait is completely unique;
+    // 0 hits: BLAST found no alignments at all; the bait is completely unique;
     // no identity penalty applies.
     if hits == 0 {
         return 1.0;
     }
 
     let hit_factor = match hits {
-        // 1 hit: only the expected self-alignment — also perfectly specific.
+        // 1 hit: only the expected self-alignment, also perfectly specific.
         1 => 1.0,
         _ => (1.0 - (hits as f64).log10() / 2.0).clamp(0.0, 1.0),
     };
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn test_mfe_score_threshold_is_perfect() {
-        // Anything at or above -9 kcal/mol scores 1.0 — no penalty.
+        // Anything at or above -9 kcal/mol scores 1.0, with no penalty.
         assert_eq!(mfe_score(-9.0), 1.0);
         assert_eq!(mfe_score(-5.0), 1.0);
     }
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn test_blast_specificity_zero_hits_is_one() {
-        // 0 hits means BLAST found no alignments — the bait is completely unique.
+        // 0 hits means BLAST found no alignments; the bait is completely unique.
         assert_eq!(blast_specificity_score(0, None), 1.0);
         assert_eq!(blast_specificity_score(0, Some(99.0)), 1.0);
     }

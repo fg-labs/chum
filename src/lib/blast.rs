@@ -510,7 +510,7 @@ mod tests {
             .expect("makeblastdb failed to spawn");
         assert!(mdb.status.success(), "makeblastdb exited with failure");
 
-        // Query with the exact same sequence — expect a perfect hit.
+        // Query with the exact same sequence; expect a perfect hit.
         let runner = BlastnAligner::new("testdb", Some(dir.path().to_path_buf())).unwrap();
 
         let results = runner.align_batch(&[&seq]).expect("align_batch failed");
