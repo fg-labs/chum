@@ -120,6 +120,7 @@ configuration by default for ssDNA baits.";
 /// Hybrid selection bait toolkit.
 #[derive(Debug, Parser)]
 #[command(
+    name = "chum",
     author,
     version,
     color = clap::ColorChoice::Always,

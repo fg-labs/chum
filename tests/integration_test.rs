@@ -12,7 +12,7 @@ const BLAST_TEST_SEQ: &str = "TCTCCCTGTCTAGGGGGGAGTGCACCCTCCTTAGGCAGTGGGGTCTGTGC
 const BLAST_DB: &str = "hs38DH-chr3:129530791-129531030";
 
 fn chum() -> Command {
-    assert_cmd::cargo::cargo_bin_cmd!(env!("CARGO_PKG_NAME"))
+    assert_cmd::cargo::cargo_bin_cmd!("chum")
 }
 
 fn score() -> Command {

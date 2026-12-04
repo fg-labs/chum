@@ -1,15 +1,16 @@
 [package]
-name = "chum"
-version = "0.3.0"
+name = "fg-chum"
+version = "0.4.0"
 authors = ["Clint Valentine <valentine.clint@gmail.com>"]
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/fg-labs/chum"
-description = "In silico hybrid selection bait validator."
-documentation = "https://github.com/fg-labs/chum/README.md"
+description = "In silico hybrid selection bait validator (installs the `chum` binary)."
 categories = ["command-line-utilities", "science"]
 keywords = ["bioinformatics", "bait", "hybrid-selection", "probe"]
+include = ["/src/**/*", "/LICENSE", "/README.md"]
 
 [profile.release]
 codegen-units = 1
@@ -35,12 +36,12 @@ clap = { version = "4", features = ["derive", "wrap_help"], optional = true }
 csv = "1"
 env_logger = { version = "0.11", optional = true }
 log = "0.4"
-noodles = { version = "0", features = ["bgzf", "tabix", "csi", "core", "sam"] }
+noodles = { version = "0.107", features = ["bgzf", "tabix", "csi", "core", "sam"] }
 proglog = { version = "0.4", optional = true }
 rayon = "1"
 rust-lapper = "1"
 serde = { version = "1", features = ["derive"] }
-statrs = "0"
+statrs = "0.18"
 tempfile = "3"
 thiserror = "2"
 
