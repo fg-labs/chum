@@ -1,5 +1,7 @@
 //! Sequence-based bait metrics computed directly from the nucleotide string.
 
+use std::iter::FusedIterator;
+
 use crate::error::{Error, Result};
 
 /// Return the reverse complement of a DNA sequence (case-preserving, IUPAC-aware).
@@ -88,24 +90,7 @@ pub fn masked_bases(seq: &str) -> u32 {
 /// assert_eq!(count_homopolymers_min("ACNNNNNGT", 3), 0);
 /// ```
 pub fn count_homopolymers_min(seq: &str, min_len: usize) -> u32 {
-    if seq.is_empty() {
-        return 0;
-    }
-    let chars: Vec<char> = seq.chars().map(|c| c.to_ascii_uppercase()).collect();
-    let mut count = 0u32;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let mut j = i + 1;
-        while j < chars.len() && chars[j] == c {
-            j += 1;
-        }
-        if matches!(c, 'A' | 'C' | 'G' | 'T') && j - i >= min_len {
-            count += 1;
-        }
-        i = j;
-    }
-    count
+    homopolymer_spans(seq.as_bytes(), min_len, 0).count() as u32
 }
 
 /// Count distinct homopolymer runs of length ≥ 3 (case-insensitive).
@@ -147,26 +132,126 @@ pub fn is_mito_chrom(name: &str) -> bool {
 /// assert_eq!(longest_homopolymer_size("ACNNNNNGT"), 1);
 /// ```
 pub fn longest_homopolymer_size(seq: &str) -> u32 {
-    if seq.is_empty() {
-        return 0;
-    }
-    let chars: Vec<char> = seq.chars().map(|c| c.to_ascii_uppercase()).collect();
-    let mut max_run = 0u32;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        let mut j = i + 1;
-        while j < chars.len() && chars[j] == c {
-            j += 1;
-        }
-        let run_len = (j - i) as u32;
-        if matches!(c, 'A' | 'C' | 'G' | 'T') && run_len > max_run {
-            max_run = run_len;
-        }
-        i = j;
-    }
-    max_run
+    homopolymer_spans(seq.as_bytes(), 1, 0)
+        .map(|span| span.len as u32)
+        .max()
+        .unwrap_or(0)
 }
+
+/// A homopolymer run within a sequence, as yielded by [`homopolymer_spans`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HomopolymerSpan {
+    /// The 0-based offset of the first base of the run.
+    pub start: usize,
+    /// The number of bytes the run covers, including any gap bases inside it.
+    pub len: usize,
+    /// The repeated nucleotide, uppercased (`A`, `C`, `G` or `T`).
+    pub base: u8,
+}
+
+impl HomopolymerSpan {
+    /// Return the 0-based, exclusive end offset of the run.
+    pub fn end(&self) -> usize {
+        self.start + self.len
+    }
+}
+
+/// Iterate the homopolymer runs of a sequence as [`HomopolymerSpan`]s, left to right.
+///
+/// Bases are compared case-insensitively, so soft-masked (lowercase) bases join runs of
+/// their uppercase forms. Only A/C/G/T form runs; `N`, `.` and any other byte never do.
+///
+/// With `max_gap = 0` each exact run of at least `min_len` identical bases is yielded.
+/// With `max_gap > 0` near-homopolymers are merged: a run, then at most `max_gap` other
+/// bytes (of any kind), then the same base again are joined into one span. Merging is
+/// greedy and chains, so `AAACAAACAAA` with `max_gap = 1` is one span of length 11. A
+/// span is yielded when the bases matching its `base` (gap bases excluded) number at
+/// least `min_len`, and its `len` covers the gap bases inside it. Spans never overlap:
+/// a run inside the gap of a yielded span is not reported on its own.
+///
+/// The iterator borrows `seq` and allocates nothing.
+///
+/// # Examples
+/// ```
+/// use chumlib::sequence::{HomopolymerSpan, homopolymer_spans};
+/// let spans: Vec<_> = homopolymer_spans(b"ACGTTTTCaaaa", 3, 0).collect();
+/// assert_eq!(
+///     spans,
+///     vec![
+///         HomopolymerSpan { start: 3, len: 4, base: b'T' },
+///         HomopolymerSpan { start: 8, len: 4, base: b'A' },
+///     ],
+/// );
+/// // Two runs of A split by one C merge into one near-homopolymer.
+/// let span = homopolymer_spans(b"GAAACAAG", 5, 1).next().unwrap();
+/// assert_eq!(span, HomopolymerSpan { start: 1, len: 6, base: b'A' });
+/// ```
+pub fn homopolymer_spans(seq: &[u8], min_len: usize, max_gap: usize) -> HomopolymerSpans<'_> {
+    HomopolymerSpans {
+        seq,
+        pos: 0,
+        min_len,
+        max_gap,
+    }
+}
+
+/// An iterator over the homopolymer runs of a sequence, built by [`homopolymer_spans`].
+#[derive(Debug, Clone)]
+pub struct HomopolymerSpans<'a> {
+    seq: &'a [u8],
+    pos: usize,
+    min_len: usize,
+    max_gap: usize,
+}
+
+impl HomopolymerSpans<'_> {
+    /// Return the offset of the first byte at or after `from` that is not `base`.
+    fn run_end(&self, from: usize, base: u8) -> usize {
+        self.seq[from..]
+            .iter()
+            .position(|b| b.to_ascii_uppercase() != base)
+            .map_or(self.seq.len(), |offset| from + offset)
+    }
+}
+
+impl Iterator for HomopolymerSpans<'_> {
+    type Item = HomopolymerSpan;
+
+    fn next(&mut self) -> Option<HomopolymerSpan> {
+        while self.pos < self.seq.len() {
+            let start = self.pos;
+            let base = self.seq[start].to_ascii_uppercase();
+            let first_end = self.run_end(start + 1, base);
+            if !matches!(base, b'A' | b'C' | b'G' | b'T') {
+                self.pos = first_end;
+                continue;
+            }
+            let mut end = first_end;
+            let mut matching = first_end - start;
+            let window_end = |end: usize| end.saturating_add(self.max_gap).saturating_add(1);
+            while let Some(next) = (end + 1..window_end(end).min(self.seq.len()))
+                .find(|&i| self.seq[i].to_ascii_uppercase() == base)
+            {
+                let next_end = self.run_end(next, base);
+                matching += next_end - next;
+                end = next_end;
+            }
+            if matching >= self.min_len {
+                self.pos = end;
+                return Some(HomopolymerSpan {
+                    start,
+                    len: end - start,
+                    base,
+                });
+            }
+            // Resume after the first run so runs inside its gaps are still considered.
+            self.pos = first_end;
+        }
+        None
+    }
+}
+
+impl FusedIterator for HomopolymerSpans<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -400,5 +485,120 @@ mod tests {
         assert_eq!(count_homopolymers_min("ACNNNNNGT", 3), 0);
         // Real run plus an N run → only the real run counts.
         assert_eq!(count_homopolymers_min("AAAANNNNN", 3), 1);
+    }
+
+    fn spans(seq: &str, min_len: usize, max_gap: usize) -> Vec<(usize, usize, u8)> {
+        homopolymer_spans(seq.as_bytes(), min_len, max_gap)
+            .map(|span| (span.start, span.len, span.base))
+            .collect()
+    }
+
+    #[test]
+    fn test_homopolymer_spans_empty() {
+        assert_eq!(spans("", 1, 0), vec![]);
+        assert_eq!(spans("", 3, 2), vec![]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_exact_runs() {
+        assert_eq!(
+            spans("ACGTTTTCAAAA", 3, 0),
+            vec![(3, 4, b'T'), (8, 4, b'A')]
+        );
+        assert_eq!(spans("ACGTTTTCAAAA", 5, 0), vec![]);
+        assert_eq!(
+            spans("AACG", 1, 0),
+            vec![(0, 2, b'A'), (2, 1, b'C'), (3, 1, b'G')],
+        );
+    }
+
+    #[test]
+    fn test_homopolymer_spans_min_len_zero_yields_every_run() {
+        assert_eq!(spans("AAC", 0, 0), spans("AAC", 1, 0));
+    }
+
+    #[test]
+    fn test_homopolymer_spans_runs_at_sequence_ends() {
+        assert_eq!(spans("GGGACTTT", 3, 0), vec![(0, 3, b'G'), (5, 3, b'T')]);
+        assert_eq!(spans("CCCCC", 3, 0), vec![(0, 5, b'C')]);
+        assert_eq!(spans("AAAAC", 3, 1), vec![(0, 4, b'A')]);
+        assert_eq!(spans("AAACA", 4, 1), vec![(0, 5, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_case_insensitive() {
+        assert_eq!(
+            spans("acgtttTCaAaA", 3, 0),
+            vec![(3, 4, b'T'), (8, 4, b'A')]
+        );
+    }
+
+    #[test]
+    fn test_homopolymer_spans_ignore_non_nucleotides() {
+        assert_eq!(spans("NNNNN....", 1, 0), vec![]);
+        assert_eq!(spans("ACNNNNNGT", 2, 0), vec![]);
+        assert_eq!(spans("AAAANNNNN", 3, 0), vec![(0, 4, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_merge_across_a_gap() {
+        assert_eq!(spans("GAAACAAG", 5, 1), vec![(1, 6, b'A')]);
+        assert_eq!(spans("GAAACCAAG", 5, 2), vec![(1, 7, b'A')]);
+        assert_eq!(spans("AAAANAAAA", 8, 1), vec![(0, 9, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_gap_longer_than_max_gap_does_not_merge() {
+        assert_eq!(spans("GAAACCAAG", 5, 1), vec![]);
+        assert_eq!(spans("GAAACCAAG", 3, 1), vec![(1, 3, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_max_gap_zero_does_not_merge() {
+        assert_eq!(spans("AAACAAA", 3, 0), vec![(0, 3, b'A'), (4, 3, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_min_len_excludes_gap_bases() {
+        assert_eq!(spans("ACCA", 3, 2), vec![]);
+        assert_eq!(spans("ACCA", 2, 2), vec![(0, 4, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_merged_runs_chain() {
+        assert_eq!(spans("AAACAAACAAA", 9, 1), vec![(0, 11, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_gap_runs_considered_when_merge_fails() {
+        assert_eq!(spans("AACCCCA", 4, 4), vec![(2, 4, b'C')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_merged_span_swallows_runs_in_its_gap() {
+        assert_eq!(spans("AACCCA", 3, 3), vec![(0, 6, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_huge_max_gap_does_not_overflow() {
+        assert_eq!(spans("AACGA", 3, usize::MAX), vec![(0, 5, b'A')]);
+    }
+
+    #[test]
+    fn test_homopolymer_span_end() {
+        let span = HomopolymerSpan {
+            start: 3,
+            len: 4,
+            base: b'T',
+        };
+        assert_eq!(span.end(), 7);
+    }
+
+    #[test]
+    fn test_homopolymer_spans_fused() {
+        let mut iter = homopolymer_spans(b"AAA", 3, 0);
+        assert!(iter.next().is_some());
+        assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
     }
 }
