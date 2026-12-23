@@ -39,7 +39,7 @@ log = "0.4"
 noodles = { version = "0.107", features = ["bgzf", "tabix", "csi", "core", "sam"] }
 proglog = { version = "0.4", optional = true }
 rayon = "1"
-rust-lapper = "1"
+rust-lapper = "2"
 serde = { version = "1", features = ["derive"] }
 statrs = "0.18"
 tempfile = "3"
